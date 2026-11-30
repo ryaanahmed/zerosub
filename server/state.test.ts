@@ -58,6 +58,32 @@ describe("salvageState", () => {
 });
 
 describe("StateStore", () => {
+  it("moves the original input identity out of old create requests and drops acknowledged prompts on write", async () => {
+    const path = join(dir, "state.json");
+    const edge = { agentId: "child", reservedAt: account.createdAt };
+    const intent = {
+      workspaceId: null,
+      cwd: dir,
+      title: "Continue this task",
+      prompt: "Original prompt",
+      labels: {},
+      config: { provider: "claude/opus" },
+      binding: { accountId: account.id, source: "thread", at: account.createdAt },
+      initialInputId: "turn:original",
+    };
+    await writeFile(path, JSON.stringify({ continuations: {
+      acknowledged: { ...edge, acknowledged: true, intent },
+      pending: { ...edge, acknowledged: false, intent },
+    } }));
+    await new StateStore(path).update(() => undefined);
+    const { continuations } = JSON.parse(await readFile(path, "utf8"));
+    expect(continuations.acknowledged).toEqual({ ...edge, acknowledged: true, initialInputId: intent.initialInputId });
+    expect(continuations.pending).toMatchObject({
+      acknowledged: false, initialInputId: intent.initialInputId, intent: { prompt: intent.prompt },
+    });
+    expect(continuations.pending.intent).not.toHaveProperty("initialInputId");
+  });
+
   it("backs up a file it can't parse instead of silently discarding it", async () => {
     const path = join(dir, "state.json");
     await writeFile(path, "{ not json");

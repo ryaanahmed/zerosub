@@ -63,6 +63,7 @@ const ContinuationEdgeSchema = z.object({
   agentId: z.string(),
   reservedAt: z.string(),
   acknowledged: z.boolean(),
+  initialInputId: z.string().optional(),
   // Reuse the original request and account even when the source has since received more input.
   intent: z.object({
     workspaceId: z.string().nullable(),
@@ -78,11 +79,19 @@ const ContinuationEdgeSchema = z.object({
       contextPolicy: ContinuationContextPolicySchema.optional(),
     }),
     binding: BindingSchema,
+    // Earlier builds kept the input identity inside the create request.
     initialInputId: z.string().optional(),
   }).optional(),
+}).transform((edge) => {
+  if (edge.intent) {
+    const { initialInputId, ...intent } = edge.intent;
+    edge.initialInputId ??= initialInputId;
+    edge.intent = edge.acknowledged ? undefined : intent;
+  }
+  return edge;
 });
 export type ContinuationEdge = z.infer<typeof ContinuationEdgeSchema>;
-export type ContinuationIntent = NonNullable<ContinuationEdge["intent"]>;
+export type ContinuationIntent = Omit<NonNullable<ContinuationEdge["intent"]>, "initialInputId">;
 
 const ForwardedInputSchema = z.object({
   agentId: z.string(),

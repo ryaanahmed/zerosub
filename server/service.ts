@@ -58,7 +58,6 @@ import {
   findAccount,
   mainAccount,
   type ContinuationEdge,
-  type ContinuationIntent,
   type StoredAccount,
   type StoredState,
 } from "./state";
@@ -88,6 +87,7 @@ const PRUNE_MS = 10 * 60_000;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
 const AGENT_LIST_MS = 3_000;
+const CONTINUATION_RESERVATION_TTL_MS = 10 * 60_000;
 
 const DEFAULT_PREFERENCES: Preferences = {
   autoSwitch: true,
@@ -132,7 +132,8 @@ type ContinuationRequest = {
   family: Family;
   reason: ContinuationReason;
   failedTurn?: TurnEnded;
-  prepare?: () => Promise<ContinuationIntent>;
+  discover?: boolean;
+  prepare?: () => ReturnType<typeof prepareContinuation>;
 };
 type ContinuationResult = { continuation: Continuation; reused: boolean };
 
@@ -162,6 +163,7 @@ export class Service {
   private readonly unavailableTurns = new Map<string, Promise<void>>();
   /** Serialize edge changes with delivery so a forward sees the current leaf. */
   private readonly continuationLock = new Mutex();
+  private continuationsRebuilt = false;
   /** One failover at a time per exhausted account. */
   private readonly failoverLocks = new Map<string, Mutex>();
   private readonly switchGuard = new SwitchGuard();
@@ -198,9 +200,7 @@ export class Service {
   }
 
   async start(paseo?: PaseoApi): Promise<void> {
-    const discovery = paseo && this.continuationLock.run(() => this.rebuildContinuations(paseo)).catch((error: unknown) =>
-      log("could not recover continuation links at startup", error),
-    );
+    const discovery = paseo && this.continuationLock.run(() => this.discoverContinuations(paseo));
     // The last readings show right away; fresh ones replace them as they arrive.
     for (const [accountId, reading] of await loadReadings()) if (!this.usage.has(accountId)) this.usage.set(accountId, reading);
     await Promise.all(FAMILIES.map((family) => this.ensureFamily(family)));
@@ -952,14 +952,21 @@ export class Service {
     }
   }
 
-  /**
-   * Carries an agent's work on in a new agent on the other provider (Claude ↔ ChatGPT), for when
-   * every account of its own provider is out. The new agent gets the conversation so far and a mode
-   * no more permissive than the original's; the original stays as it was.
-   */
+  /** Discovery is best effort. A later request can retry until a full scan succeeds. */
+  private async discoverContinuations(paseo: PaseoApi): Promise<void> {
+    if (this.continuationsRebuilt) return;
+    try {
+      await this.rebuildContinuations(paseo);
+      this.continuationsRebuilt = true;
+    } catch (error) {
+      log("could not rebuild continuation links", error);
+    }
+  }
+
   private async rebuildContinuations(paseo: PaseoApi): Promise<void> {
     const { agents, complete } = await listAgents(paseo, true);
     if (!complete) throw new Error("Could not check every agent for existing continuations.");
+    const known = new Set(agents.map((agent) => agent.id));
     const children = new Map<string, AgentInfo>();
     for (const agent of agents) {
       const parent = agent.continuedFrom;
@@ -972,11 +979,17 @@ export class Service {
     }
     const state = await this.store.read();
     const missing = [...children].filter(([source]) => !state.continuations[source]);
-    if (missing.length === 0) return;
+    const orphaned = Object.entries(state.continuations)
+      .filter(([source, edge]) => !known.has(source) && !known.has(edge.agentId));
+    const undeliverable = Object.entries(state.forwardedInputs)
+      .filter(([, input]) => !known.has(input.agentId));
+    if (missing.length === 0 && orphaned.length === 0 && undeliverable.length === 0) return;
     await this.store.update((draft) => {
       for (const [source, child] of missing) {
         draft.continuations[source] ??= { agentId: child.id, reservedAt: child.createdAt, acknowledged: true };
       }
+      for (const [source] of orphaned) delete draft.continuations[source];
+      for (const [key] of undeliverable) delete draft.forwardedInputs[key];
     });
   }
 
@@ -987,11 +1000,12 @@ export class Service {
       if (existing) return { continuation: existing, reused: true };
       if (!request.prepare) return undefined;
 
-      const intent = await request.prepare();
+      const { intent, initialInputId } = await request.prepare();
       const edge: ContinuationEdge = {
         agentId: randomUUID(),
         reservedAt: new Date().toISOString(),
         acknowledged: false,
+        initialInputId,
         intent,
       };
       await this.store.update((draft) => {
@@ -1006,7 +1020,7 @@ export class Service {
   /** Resume in place only while this agent owns the work. */
   private resumeAfterLimit(paseo: PaseoApi, agentId: string, request: ContinuationRequest): Promise<boolean> {
     return this.continuationLock.run(async () => {
-      if (await this.existingContinuation(paseo, agentId, request)) return false;
+      if (await this.existingContinuation(paseo, agentId, { ...request, discover: false })) return false;
       await paseo.agents.ref(agentId).send(this.prefs.continuePrompt);
       return true;
     });
@@ -1015,8 +1029,8 @@ export class Service {
   /** The caller holds the continuation lock while reading the chain and forwarding. */
   private async existingContinuation(paseo: PaseoApi, sourceId: string, request: ContinuationRequest): Promise<Continuation | undefined> {
     let state = await this.store.read();
-    if (!state.continuations[sourceId]) {
-      await this.rebuildContinuations(paseo);
+    if (!state.continuations[sourceId] && !this.continuationsRebuilt && request.discover !== false) {
+      await this.discoverContinuations(paseo);
       state = await this.store.read();
     }
     const first = state.continuations[sourceId];
@@ -1036,18 +1050,26 @@ export class Service {
 
     // Only an explicit missing snapshot is evidence to retry. Transport errors propagate.
     const leaf = (await paseo.agents.ref(edge.agentId).refresh())?.agent;
-    const continuation = leaf
-      ? { agentId: edge.agentId, title: leaf.title ?? edge.intent?.title ?? edge.agentId }
-      : edge.intent
-        ? await this.createReservedContinuation(paseo, parent, edge)
-        : { agentId: edge.agentId, title: edge.agentId };
+    if (!leaf && !edge.acknowledged && Date.now() - Date.parse(edge.reservedAt) > CONTINUATION_RESERVATION_TTL_MS) {
+      await this.store.update((draft) => {
+        delete draft.continuations[parent];
+        delete draft.bindings[edge.agentId];
+      });
+      // An ancestor still points to its original child after its missing descendant expires.
+      return parent === sourceId ? undefined : this.existingContinuation(paseo, sourceId, request);
+    }
+
+    const retry = !leaf && !edge.acknowledged && Boolean(edge.intent);
+    const continuation = retry
+      ? await this.createReservedContinuation(paseo, parent, edge)
+      : { agentId: edge.agentId, title: leaf?.title ?? edge.intent?.title ?? edge.agentId };
     if (leaf && !edge.acknowledged) await this.acknowledgeContinuation(parent);
 
     let delivery: string;
     if (leaf?.archivedAt) delivery = "Nothing was forwarded because the continuation is archived.";
-    else if (!leaf && !edge.intent) delivery = "Nothing was forwarded because Paseo no longer has the continuation.";
+    else if (!leaf && !retry) delivery = "Nothing was forwarded because Paseo no longer has the continuation.";
     else if (!request.failedTurn) delivery = "There was no failed input to forward.";
-    else delivery = await this.forwardFailedInput(paseo, continuation.agentId, request.failedTurn, first.intent?.initialInputId);
+    else delivery = await this.forwardFailedInput(paseo, continuation.agentId, request.failedTurn, first.initialInputId);
 
     console.error(`[ZeroSub] source ${sourceId}, continuation ${continuation.agentId}: ${delivery}`);
     const account = findAccount(state, state.bindings[sourceId]?.accountId);
@@ -1061,7 +1083,7 @@ export class Service {
       continuedIn: continuation,
       toFamily: null,
       outcome: "stayed",
-      detail: `This work continues in “${continuation.title}” (${continuation.agentId}). ${delivery}`,
+      detail: `The recorded continuation is “${continuation.title}” (${continuation.agentId}). ${delivery}`,
       at: new Date().toISOString(),
     }, `continuation-${randomUUID()}`);
     return continuation;
@@ -1075,14 +1097,17 @@ export class Service {
       await this.store.update((draft) => { draft.bindings[edge.agentId] ??= intent.binding; });
     }
     const continuation = await continueInNewAgent(paseo, edge.agentId, intent);
-    if (!edge.acknowledged) await this.acknowledgeContinuation(sourceId);
+    await this.acknowledgeContinuation(sourceId);
     return continuation;
   }
 
   private async acknowledgeContinuation(sourceId: string): Promise<void> {
     await this.store.update((draft) => {
       const edge = draft.continuations[sourceId];
-      if (edge) edge.acknowledged = true;
+      if (edge) {
+        edge.acknowledged = true;
+        delete edge.intent;
+      }
     });
   }
 
@@ -1133,7 +1158,7 @@ export class Service {
     source: "auto" | "user",
     failedTurn?: TurnEnded,
   ): Promise<{ fork: Continuation; account: StoredAccount; family: Family } | { existing: Continuation } | { skipped: string }> {
-    const request = { family, reason: source === "auto" ? "limit" : "manual", failedTurn } as const;
+    const request = { family, reason: source === "auto" ? "limit" : "manual", failedTurn, discover: source === "user" } as const;
     const existing = await this.continueAgent(paseo, agentId, request);
     if (existing) return { existing: existing.continuation };
     const other = OTHER_FAMILY[family];
@@ -1165,6 +1190,7 @@ export class Service {
 
     const result = await this.continueAgent(paseo, agentId, {
       ...request,
+      discover: false,
       prepare: () => prepareContinuation({
         paseo,
         sourceAgentId: agentId,
@@ -1228,6 +1254,7 @@ export class Service {
   ): Promise<ContinuationResult> {
     const result = await this.continueAgent(paseo, agentId, {
       ...request,
+      discover: false,
       prepare: () => prepareContinuation({
         paseo,
         sourceAgentId: agentId,
@@ -1972,7 +1999,8 @@ async function listAgents(paseo: PaseoApi, includeArchived: boolean): Promise<{ 
       page: { limit: 200, ...(cursor ? { cursor } : {}) },
     });
     for (const { agent } of result.entries) agents.push(toAgentInfo(agent));
-    if (!result.pageInfo.hasMore || !result.pageInfo.nextCursor) return { agents, complete: true };
+    if (!result.pageInfo.hasMore) return { agents, complete: true };
+    if (!result.pageInfo.nextCursor || result.pageInfo.nextCursor === cursor) break;
     cursor = result.pageInfo.nextCursor;
   }
   return { agents, complete: false };

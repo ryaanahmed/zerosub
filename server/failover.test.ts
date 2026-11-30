@@ -427,6 +427,10 @@ describe("forking to the other provider", () => {
       const agent = agents.find((entry) => entry.id === id);
       return agent ? { agent } : null;
     });
+    const list = vi.fn(async (options?: { filter?: { includeArchived?: boolean } }) => ({
+      entries: agents.filter((agent) => options?.filter?.includeArchived || !agent.archivedAt).map((agent) => ({ agent })),
+      pageInfo: { hasMore: false, nextCursor: null },
+    }));
     const paseo = {
       config: { get: async () => ({ config: { providers: {} } }) },
       providers: {
@@ -438,10 +442,7 @@ describe("forking to the other provider", () => {
         ref: () => ({ agents: { create } }),
       },
       agents: {
-        list: async (options?: { filter?: { includeArchived?: boolean } }) => ({
-          entries: agents.filter((agent) => options?.filter?.includeArchived || !agent.archivedAt).map((agent) => ({ agent })),
-          pageInfo: { hasMore: false, nextCursor: null },
-        }),
+        list,
         ref: (id: string) => ({
           refresh: () => refresh(id),
           send: (text: string, options?: (typeof sent)[number]["options"]) => send(id, text, options),
@@ -489,7 +490,7 @@ describe("forking to the other provider", () => {
         context,
       );
     const rebuild = () => newService(new StateStore(join(root, "state.json")));
-    return { store, created, create, send, sent, source, agents, refresh, notes, limitTurn, history, historyTurnIds, historyReads, service, paseo, rebuild };
+    return { store, created, create, send, sent, source, agents, refresh, list, notes, limitTurn, history, historyTurnIds, historyReads, service, paseo, rebuild };
   }
 
   it("carries the work on with the other provider, at the same permission level", async () => {
@@ -581,6 +582,45 @@ describe("forking to the other provider", () => {
     const prefix = "This input was addressed to the earlier session “Fix the build”, which this session continues.\n";
     const userMessage = (text: string): AgentTimelineItem => ({ type: "user_message", text });
     const codex = () => setUpFork("auto", {}, undefined, "codex");
+
+    it("does not scan for a limit on an unedged source after discovery completes", async () => {
+      const scenario = await codex();
+      await scenario.service.start(scenario.paseo as never);
+      try {
+        expect(scenario.list).toHaveBeenCalledTimes(1);
+        scenario.list.mockClear();
+        await scenario.limitTurn("first", [userMessage("Initial task")]);
+        expect(scenario.list).not.toHaveBeenCalled();
+        expect(scenario.created).toHaveLength(1);
+        expect(scenario.created[0]?.labels).toEqual({ "zerosub.continued-from": AGENT });
+      } finally {
+        await scenario.service.stop();
+      }
+    });
+
+    it.each(["incomplete", "failed"])("fails over after a %s discovery and retries discovery on a later request", async (failure) => {
+      const scenario = await codex();
+      const oldEdge = { agentId: "missing-child", reservedAt: "2026-09-22T00:00:00.000Z", acknowledged: true };
+      await scenario.store.update((draft) => { draft.continuations["missing-source"] = oldEdge; });
+      if (failure === "incomplete") {
+        scenario.list.mockResolvedValueOnce({ entries: [], pageInfo: { hasMore: true, nextCursor: null } });
+      } else {
+        scenario.list.mockRejectedValueOnce(new Error("List request timed out"));
+      }
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.created[0]?.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(scenario.list).toHaveBeenCalledTimes(1);
+      expect((await scenario.store.read()).continuations["missing-source"]).toEqual(oldEdge);
+
+      const otherSource = "second-source";
+      scenario.agents.push({ ...scenario.source, id: otherSource });
+      await scenario.limitTurn("second", [userMessage("Second task")], otherSource);
+      expect(scenario.created).toHaveLength(2);
+      expect(scenario.created[1]?.labels).toEqual({ "zerosub.continued-from": otherSource });
+      expect(scenario.list).toHaveBeenCalledTimes(2);
+      expect((await scenario.store.read()).continuations["missing-source"]).toBeUndefined();
+    });
 
     it("queues each later failed turn once even when the source reports a different account or the plugin reloads", async () => {
       const scenario = await codex();
@@ -711,7 +751,33 @@ describe("forking to the other provider", () => {
         text: prefix + "A later request",
         options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
       }]);
-      expect((await new StateStore(join(root, "state.json")).read()).continuations[AGENT]?.acknowledged).toBe(true);
+      const edge = (await new StateStore(join(root, "state.json")).read()).continuations[AGENT];
+      expect(edge).toMatchObject({ agentId: child.agentId, acknowledged: true, initialInputId: "turn:first" });
+      expect(edge?.intent).toBeUndefined();
+    });
+
+    it("discards an expired missing reservation and its binding before creating a new child", async () => {
+      const scenario = await codex();
+      scenario.create.mockImplementationOnce(async (request) => {
+        scenario.created.push(request);
+        throw new Error("Create failed before registration");
+      });
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      const expired = scenario.created[0]!;
+      await scenario.store.update((draft) => {
+        draft.continuations[AGENT]!.reservedAt = new Date(Date.now() - 11 * 60_000).toISOString();
+      });
+      await scenario.limitTurn("second", [userMessage("Later request")]);
+
+      expect(scenario.created).toHaveLength(2);
+      const child = scenario.created[1]!;
+      expect(child.agentId).not.toBe(expired.agentId);
+      expect(child.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(child.prompt).toContain("Later request");
+      expect(scenario.sent).toHaveLength(0);
+      const state = await scenario.store.read();
+      expect(state.bindings[expired.agentId]).toBeUndefined();
+      expect(state.continuations[AGENT]).toMatchObject({ agentId: child.agentId, acknowledged: true, initialInputId: "turn:second" });
     });
 
     it("adopts an existing child when the create acknowledgement was lost", async () => {
@@ -731,7 +797,62 @@ describe("forking to the other provider", () => {
         text: prefix + "Please carry this on",
         options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
       }]);
-      expect((await new StateStore(join(root, "state.json")).read()).continuations[AGENT]?.acknowledged).toBe(true);
+      const edge = (await new StateStore(join(root, "state.json")).read()).continuations[AGENT];
+      expect(edge).toMatchObject({ acknowledged: true, initialInputId: "turn:first" });
+      expect(edge?.intent).toBeUndefined();
+    });
+
+    it("retains an acknowledged edge after the daemon deletes its child", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      const child = scenario.created[0]!;
+      const index = scenario.agents.findIndex((agent) => agent.id === child.agentId);
+      expect(index).toBeGreaterThanOrEqual(0);
+      scenario.agents.splice(index, 1);
+      const rebuilt = scenario.rebuild();
+      await rebuilt.start(scenario.paseo as never);
+      try {
+        await scenario.limitTurn("late", [userMessage("A later request")], AGENT, rebuilt);
+        expect(scenario.created).toHaveLength(1);
+        expect(scenario.sent).toHaveLength(0);
+        expect(scenario.notes.at(-1)).toMatchObject({
+          continuedIn: { agentId: child.agentId },
+          detail: expect.stringContaining("Paseo no longer has the continuation"),
+        });
+        const edge = (await new StateStore(join(root, "state.json")).read()).continuations[AGENT];
+        expect(edge).toMatchObject({ agentId: child.agentId, acknowledged: true, initialInputId: "turn:first" });
+        expect(edge?.intent).toBeUndefined();
+      } finally {
+        await rebuilt.stop();
+      }
+    });
+
+    it("prunes edges with two missing endpoints and receipts with a missing recipient on complete discovery", async () => {
+      const scenario = await codex();
+      const at = new Date().toISOString();
+      const archived = "archived-child";
+      scenario.agents.push({ ...scenario.source, id: archived, archivedAt: at });
+      const edge = (agentId: string) => ({ agentId, acknowledged: true, reservedAt: at });
+      await scenario.store.update((draft) => {
+        draft.continuations = {
+          [AGENT]: edge("deleted-child"),
+          "deleted-parent": edge(archived),
+          "orphaned-parent": edge("orphaned-child"),
+        };
+        draft.forwardedInputs = {
+          keep: { agentId: archived, pendingMessage: null },
+          prune: { agentId: "deleted-child", pendingMessage: "Pending input" },
+        };
+      });
+      await scenario.service.start(scenario.paseo as never);
+      try {
+        expect(scenario.list).toHaveBeenCalledWith({ filter: { includeArchived: true }, page: { limit: 200 } });
+        const state = await scenario.store.read();
+        expect(state.continuations).toEqual({ [AGENT]: edge("deleted-child"), "deleted-parent": edge(archived) });
+        expect(state.forwardedInputs).toEqual({ keep: { agentId: archived, pendingMessage: null } });
+      } finally {
+        await scenario.service.stop();
+      }
     });
 
     it("retries an ambiguous queue admission with the same recipient, id and payload after reload", async () => {

@@ -173,7 +173,7 @@ export async function prepareContinuation(options: {
   target?: ContinuationTarget;
   /** What to call the session that stopped, e.g. `Claude Code`. */
   previous?: string;
-}): Promise<ContinuationIntent> {
+}): Promise<{ intent: ContinuationIntent; initialInputId?: string }> {
   const { paseo, sourceAgentId } = options;
   const refreshed = await paseo.agents.ref(sourceAgentId).refresh();
   const source = refreshed?.agent;
@@ -205,13 +205,15 @@ export async function prepareContinuation(options: {
         ...(source.thinkingOptionId ? { thinkingOptionId: source.thinkingOptionId } : {}),
       };
   return {
-    workspaceId: source.workspaceId ?? null,
-    cwd: source.cwd,
-    config: { ...providerConfig, ...context.config },
-    title,
-    prompt: continuationPrompt(buildTranscript(entries.map(({ item }) => item)), options.why, options.previous),
-    labels: { [CONTINUED_FROM_LABEL]: sourceAgentId, ...context.labels },
-    binding: options.binding,
+    intent: {
+      workspaceId: source.workspaceId ?? null,
+      cwd: source.cwd,
+      config: { ...providerConfig, ...context.config },
+      title,
+      prompt: continuationPrompt(buildTranscript(entries.map(({ item }) => item)), options.why, options.previous),
+      labels: { [CONTINUED_FROM_LABEL]: sourceAgentId, ...context.labels },
+      binding: options.binding,
+    },
     initialInputId: input?.id,
   };
 }
