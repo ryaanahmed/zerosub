@@ -404,7 +404,7 @@ describe("forking to the other provider", () => {
       prompt: string;
       labels: Record<string, string>;
     }> = [];
-    const sent: Array<{ agentId: string; text: string; options?: { activeTurnBehavior: string; messageId: string } }> = [];
+    const sent: Array<{ agentId: string; text: string; options?: { activeTurnBehavior: string; sourceAgentId: string; messageId: string } }> = [];
     const notes: Array<{ to: string; outcome: string; toFamily: string | null; detail: string | null; continuedIn: { agentId: string } | null }> = [];
     const create = vi.fn(async (request: (typeof created)[number]) => {
       created.push(request);
@@ -651,7 +651,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual(["Use the other checkout", "Leave the result uncommitted"].map((text) => ({
         agentId: child.agentId,
         text: prefix + text,
-        options: { activeTurnBehavior: "queue", messageId: expect.stringMatching(/^zerosub-forward:/) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.stringMatching(/^zerosub-forward:/) },
       })));
       expect(scenario.sent[0]?.options?.messageId).not.toBe(scenario.sent[1]?.options?.messageId);
       expect(scenario.notes.at(-1)).toMatchObject({ continuedIn: { agentId: child.agentId }, detail: expect.stringContaining("already queued") });
@@ -692,7 +692,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual([{
         agentId: grandchild.agentId,
         text: prefix + "One more correction",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
     });
 
@@ -722,7 +722,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual([{
         agentId: child.agentId,
         text: prefix + "Finish the build",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
     });
 
@@ -749,7 +749,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual([{
         agentId: child.agentId,
         text: prefix + "A later request",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
       const edge = (await new StateStore(join(root, "state.json")).read()).continuations[AGENT];
       expect(edge).toMatchObject({ agentId: child.agentId, acknowledged: true, initialInputId: "turn:first" });
@@ -795,7 +795,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual([{
         agentId: scenario.created[0]!.agentId,
         text: prefix + "Please carry this on",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
       const edge = (await new StateStore(join(root, "state.json")).read()).continuations[AGENT];
       expect(edge).toMatchObject({ acknowledged: true, initialInputId: "turn:first" });
@@ -863,10 +863,11 @@ describe("forking to the other provider", () => {
       const late = [userMessage("New instruction")];
       await scenario.limitTurn("late", late);
       expect(scenario.notes.at(-1)?.detail).toContain("could not be confirmed");
+      expect(scenario.send).toHaveBeenCalledTimes(1);
       const [recipient, text, options] = scenario.send.mock.calls[0]!;
       expect(recipient).toBe(child.agentId);
       expect(text).toBe(prefix + "New instruction");
-      expect(options?.activeTurnBehavior).toBe("queue");
+      expect(options).toEqual({ activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) });
 
       scenario.source.title = "Renamed source";
       const rebuilt = scenario.rebuild();
@@ -905,7 +906,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual([{
         agentId: child.agentId,
         text: prefix + "For the closed session",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
       expect(scenario.notes.at(-1)).toMatchObject({ continuedIn: { agentId: child.agentId }, detail: expect.stringContaining("archived") });
     });
@@ -942,7 +943,7 @@ describe("forking to the other provider", () => {
       expect(scenario.sent).toEqual(picked.archivedAt ? [] : [{
         agentId: selected,
         text: prefix + "Please check the legacy continuation",
-        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+        options: { activeTurnBehavior: "queue", sourceAgentId: AGENT, messageId: expect.any(String) },
       }]);
     });
   });

@@ -1138,10 +1138,16 @@ export class Service {
       });
     }
     try {
-      // The daemon's client accepts queue delivery. The published SDK's send type predates it.
-      const options = { activeTurnBehavior: "queue" as const, messageId: `zerosub-forward:${key}` };
+      // New Paseo hosts require an agent sender for queue delivery. The connected client
+      // carries both fields even though the published SDK's send type predates them.
+      const options = {
+        activeTurnBehavior: "queue" as const,
+        sourceAgentId: event.agent.id,
+        messageId: `zerosub-forward:${key}`,
+      };
       await paseo.agents.ref(leafId).send(message, options);
     } catch {
+      // A rejected queue request stays pending. A plain send could interrupt the leaf.
       return `Queue admission for input ${key} could not be confirmed.`;
     }
     await this.store.update((draft) => {
