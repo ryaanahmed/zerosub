@@ -37,6 +37,24 @@ describe("salvageState", () => {
     expect(Object.keys(state.bindings)).toEqual(["a"]);
     expect(state.defaults.claude).toBe("claude-main");
   });
+
+  it("defaults old state and preserves valid continuation records during salvage", () => {
+    const old = salvageState({ accounts: [account] });
+    expect(old).toMatchObject({ dropped: false, state: { continuations: {}, forwardedInputs: {} } });
+
+    const edge = { agentId: "child", reservedAt: account.createdAt, acknowledged: true };
+    const receipt = { agentId: "child", pendingMessage: null };
+    const salvaged = salvageState({
+      continuations: { source: edge, broken: { agentId: 7 } },
+      forwardedInputs: { delivered: receipt, broken: { agentId: false } },
+    });
+    expect(salvaged).toMatchObject({
+      dropped: true,
+      state: { continuations: { source: edge }, forwardedInputs: { delivered: receipt } },
+    });
+    expect(Object.keys(salvaged.state.continuations)).toEqual(["source"]);
+    expect(Object.keys(salvaged.state.forwardedInputs)).toEqual(["delivered"]);
+  });
 });
 
 describe("StateStore", () => {

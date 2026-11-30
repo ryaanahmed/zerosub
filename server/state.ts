@@ -51,6 +51,45 @@ export const LiveSessionSchema = z.object({
 });
 export type LiveSession = z.infer<typeof LiveSessionSchema>;
 
+export const ContinuationRoleSchema = z.enum(["ustad", "mushir", "karigar", "shagird"]);
+export const ContinuationContextPolicySchema = z.object({
+  providerWindowTokens: z.number().int().positive(),
+  clientWindowTokens: z.number().int().positive(),
+  outputReserveTokens: z.number().int().nonnegative(),
+  thresholdTokens: z.number().int().positive(),
+});
+
+const ContinuationEdgeSchema = z.object({
+  agentId: z.string(),
+  reservedAt: z.string(),
+  acknowledged: z.boolean(),
+  // Reuse the original request and account even when the source has since received more input.
+  intent: z.object({
+    workspaceId: z.string().nullable(),
+    cwd: z.string(),
+    title: z.string(),
+    prompt: z.string(),
+    labels: z.record(z.string(), z.string()),
+    config: z.object({
+      provider: z.string(),
+      modeId: z.string().optional(),
+      thinkingOptionId: z.string().optional(),
+      role: ContinuationRoleSchema.optional(),
+      contextPolicy: ContinuationContextPolicySchema.optional(),
+    }),
+    binding: BindingSchema,
+    initialInputId: z.string().optional(),
+  }).optional(),
+});
+export type ContinuationEdge = z.infer<typeof ContinuationEdgeSchema>;
+export type ContinuationIntent = NonNullable<ContinuationEdge["intent"]>;
+
+const ForwardedInputSchema = z.object({
+  agentId: z.string(),
+  /** Keep the exact queue payload until the daemon confirms admission. */
+  pendingMessage: z.string().nullable(),
+});
+
 export const StoredStateSchema = z.object({
   version: z.literal(1).default(1),
   accounts: z.array(StoredAccountSchema).default([]),
@@ -61,6 +100,8 @@ export const StoredStateSchema = z.object({
   bindings: z.record(z.string(), BindingSchema).default({}),
   /** Which account each agent's live provider session was opened with. */
   sessions: z.record(z.string(), LiveSessionSchema).default({}),
+  continuations: z.record(z.string(), ContinuationEdgeSchema).default({}),
+  forwardedInputs: z.record(z.string(), ForwardedInputSchema).default({}),
 });
 export type StoredState = z.infer<typeof StoredStateSchema>;
 
@@ -104,6 +145,8 @@ export function salvageState(raw: unknown): { state: StoredState; dropped: boole
       defaults,
       bindings: records(BindingSchema, source.bindings),
       sessions: records(LiveSessionSchema, source.sessions),
+      continuations: records(ContinuationEdgeSchema, source.continuations),
+      forwardedInputs: records(ForwardedInputSchema, source.forwardedInputs),
     },
     dropped: true,
   };

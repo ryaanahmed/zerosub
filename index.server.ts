@@ -1,4 +1,4 @@
-import type { PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
+import type { PluginHookContext, PluginServerContext, PluginSettingsState } from "@getpaseo/plugin/server";
 import { ClaudeAdapter } from "./server/claude";
 import { CodexAdapter } from "./server/codex";
 import { Service, describe } from "./server/service";
@@ -18,7 +18,12 @@ import {
   submitLoginCode,
 } from "./shared/rpc";
 
-export default function contribute(server: PluginServerContext) {
+// The daemon exposes a connected readiness hook that predates its published SDK declaration.
+type ServerContext = PluginServerContext & {
+  onReady?(handler: (context: PluginHookContext) => Promise<void>): () => void;
+};
+
+export default function contribute(server: ServerContext) {
   const service = new Service({ claude: new ClaudeAdapter(), codex: new CodexAdapter() });
 
   const settings = server.registerSettings(preferences);
@@ -28,7 +33,10 @@ export default function contribute(server: PluginServerContext) {
   void settings.read().then(applySettings, (error: unknown) => console.error("[ZeroSub] could not read preferences", describe(error)));
   const stopSettings = settings.subscribe(applySettings);
 
-  void service.start().catch((error: unknown) => console.error("[ZeroSub] startup failed", describe(error)));
+  const start = (paseo?: PluginHookContext["paseo"]) =>
+    service.start(paseo).catch((error: unknown) => console.error("[ZeroSub] startup failed", describe(error)));
+  const stopReady = server.onReady?.(({ paseo }) => start(paseo));
+  if (!stopReady) void start();
 
   // Never let routing break or stall an agent: on any error, or if it takes too long (Paseo fails
   // a hook after 30s), the session simply opens on its usual login.
@@ -87,6 +95,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(setAccountEnabled, ({ accountId, enabled }, { paseo }) => service.setAccountEnabled(paseo, accountId, enabled));
 
   return async () => {
+    stopReady?.();
     stopSettings();
     await service.stop();
   };

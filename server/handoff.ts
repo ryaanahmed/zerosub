@@ -1,7 +1,8 @@
-import { randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { PluginHookContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { AgentTimelineItem } from "./adapter";
+import { ContinuationContextPolicySchema, ContinuationRoleSchema, type Binding, type ContinuationIntent } from "./state";
 
 type PaseoApi = PluginHookContext["paseo"];
 
@@ -12,13 +13,8 @@ export const SOURCE_PROFILE_LABEL = "zerosub.source-profile";
 // The daemon supplies these optional snapshot fields; the published SDK predates them.
 // Parse only the policy, descriptive role and provenance, never copy the source agent's environment.
 const ContinuationContextSchema = z.object({
-  role: z.enum(["ustad", "mushir", "karigar", "shagird"]).optional(),
-  contextPolicy: z.object({
-    providerWindowTokens: z.number().int().positive(),
-    clientWindowTokens: z.number().int().positive(),
-    outputReserveTokens: z.number().int().nonnegative(),
-    thresholdTokens: z.number().int().positive(),
-  }).optional(),
+  role: ContinuationRoleSchema.optional(),
+  contextPolicy: ContinuationContextPolicySchema.optional(),
   profileId: z.string().min(1).optional(),
   labels: z.object({ [SOURCE_PROFILE_LABEL]: z.string().min(1).optional() }).optional(),
 });
@@ -145,33 +141,48 @@ export interface ContinuationTarget {
   modeId: string;
 }
 
-/**
- * Starts a new agent in the same workspace, pre-bound to another account, and hands it the
- * conversation so far. Used where a thread cannot move between accounts (Codex encrypts its
- * reasoning per ChatGPT account, so the old thread would be rejected by the new one), and to carry
- * work over to the other provider when every account of one is out.
- */
-export async function continueInNewAgent(options: {
+interface TimelineEntry {
+  item: AgentTimelineItem;
+  turnId?: string;
+}
+
+/** The first user message of a known turn is its input. Later messages can be steers. */
+export function continuationInput(entries: readonly TimelineEntry[], turnId?: string | null) {
+  const messages = entries.filter(({ item }) => item.type === "user_message" && item.text.trim());
+  const latest = messages.at(-1);
+  const matching = turnId ? messages.find((entry) => entry.turnId === turnId) : undefined;
+  const canUseLatest = turnId === undefined || (turnId === null && !latest?.turnId) || !messages.some((row) => row.turnId);
+  const entry = matching ?? (canUseLatest ? latest : undefined);
+  if (entry?.item.type !== "user_message") return undefined;
+
+  const { text, clientMessageId, messageId } = entry.item;
+  const turn = turnId ?? entry.turnId;
+  const message = clientMessageId ?? messageId;
+  const id = turn ? `turn:${turn}` : message ? `message:${message}` : `text:${createHash("sha256").update(text).digest("hex")}`;
+  return { id, text };
+}
+
+/** Freeze the request so retries reuse the original account, workspace, and prompt. */
+export async function prepareContinuation(options: {
   paseo: PaseoApi;
   sourceAgentId: string;
   timeline?: readonly AgentTimelineItem[];
+  turnId?: string | null;
   why: string;
-  bind(agentId: string): Promise<void>;
+  binding: Binding;
   target?: ContinuationTarget;
   /** What to call the session that stopped, e.g. `Claude Code`. */
   previous?: string;
-}): Promise<Continuation> {
+}): Promise<ContinuationIntent> {
   const { paseo, sourceAgentId } = options;
   const refreshed = await paseo.agents.ref(sourceAgentId).refresh();
   const source = refreshed?.agent;
   if (!source) throw new Error("The original agent is no longer available.");
   const context = continuationContext(source);
 
-  let timeline = options.timeline;
-  if (!timeline) {
-    const page = await paseo.agents.ref(sourceAgentId).timeline.refetch({ direction: "tail", limit: 500 });
-    timeline = page.entries.map((entry) => entry.item);
-  }
+  const entries = options.timeline?.map((item) => ({ item }))
+    ?? (await paseo.agents.ref(sourceAgentId).timeline.refetch({ direction: "tail", limit: 500 })).entries;
+  const input = continuationInput(entries, options.turnId);
 
   // The SDK needs "provider/model"; an agent created with the provider default may not record one.
   // Another provider's agent starts on that provider's default model.
@@ -182,10 +193,8 @@ export async function continueInNewAgent(options: {
     : (source.model ?? source.runtimeInfo?.model ?? (await defaultModel(paseo, provider)));
   if (!model) throw new Error(`Couldn't tell which ${provider} model to use for the new agent.`);
 
-  const agentId = randomUUID();
-  await options.bind(agentId);
   const title = target
-    ? `${source.title?.trim() || "Task"} (continued on ${target.label})`
+    ? `${source.title?.trim() || "Task"} (${target.label}) (continued)`
     : `${source.title?.trim() || "Codex task"} (continued)`;
   // Modes and thinking options are provider-specific: only carry them over within one provider.
   const providerConfig = target
@@ -195,14 +204,23 @@ export async function continueInNewAgent(options: {
         ...(source.currentModeId ? { modeId: source.currentModeId } : {}),
         ...(source.thinkingOptionId ? { thinkingOptionId: source.thinkingOptionId } : {}),
       };
-  const request = {
-    agentId,
+  return {
+    workspaceId: source.workspaceId ?? null,
+    cwd: source.cwd,
     config: { ...providerConfig, ...context.config },
     title,
-    prompt: continuationPrompt(buildTranscript(timeline), options.why, options.previous),
+    prompt: continuationPrompt(buildTranscript(entries.map(({ item }) => item)), options.why, options.previous),
     labels: { [CONTINUED_FROM_LABEL]: sourceAgentId, ...context.labels },
+    binding: options.binding,
+    initialInputId: input?.id,
   };
-  if (source.workspaceId) await paseo.workspaces.ref(source.workspaceId).agents.create(request);
-  else await paseo.agents.create({ ...request, cwd: source.cwd });
+}
+
+/** Start the pre-bound child with the durable reservation's exact create request. */
+export async function continueInNewAgent(paseo: PaseoApi, agentId: string, intent: ContinuationIntent): Promise<Continuation> {
+  const { title, config, prompt, labels, workspaceId, cwd } = intent;
+  const request = { agentId, idempotencyKey: `zerosub-continuation:${agentId}`, config, title, prompt, labels };
+  if (workspaceId) await paseo.workspaces.ref(workspaceId).agents.create(request);
+  else await paseo.agents.create({ ...request, cwd });
   return { agentId, title };
 }

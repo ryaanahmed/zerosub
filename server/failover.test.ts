@@ -8,7 +8,7 @@ import { detectClaudeLimit, detectClaudeSignOut, detectCodexLimit, detectCodexSi
 import type { Family } from "../shared/model";
 import type { Reopener } from "./reopen";
 import { Service } from "./service";
-import { MAIN_ACCOUNT_ID, StateStore, type StoredState } from "./state";
+import { MAIN_ACCOUNT_ID, StateStore, StoredAccountSchema, type StoredState } from "./state";
 import { preferences } from "../shared/preferences";
 
 const MAIN = MAIN_ACCOUNT_ID.claude;
@@ -344,6 +344,8 @@ describe("turn hooks without inline history", () => {
 
 describe("forking to the other provider", () => {
   const CODEX_MAIN = MAIN_ACCOUNT_ID.codex;
+  const CODEX_SECOND = "codex-second";
+  const CODEX_THIRD = "codex-third";
   const MODES: Record<string, Array<{ id: string; label: string; colorTier: string }>> = {
     claude: [
       { id: "plan", label: "Plan Mode", colorTier: "planning" },
@@ -357,32 +359,74 @@ describe("forking to the other provider", () => {
     ],
   };
 
-  async function setUpFork(modeId: string, sourceContext: Record<string, unknown> = {}, detectLimit?: FamilyAdapter["detectLimit"]) {
+  async function setUpFork(
+    modeId: string,
+    sourceContext: Record<string, unknown> = {},
+    detectLimit?: FamilyAdapter["detectLimit"],
+    family: Family = "claude",
+  ) {
     const history: AgentTimelineItem[] = [];
+    const historyTurnIds = new Map<AgentTimelineItem, string>();
     const historyReads: Array<{ direction: "tail"; limit: number }> = [];
     const store = new StateStore(join(root, "state.json"));
-    await store.update((draft) =>
-      Object.assign(draft, {
-        accounts: [account(MAIN, "marketing", "main"), { ...account(CODEX_MAIN, "hello", "main"), family: "codex" }],
-        defaults: { claude: MAIN, codex: CODEX_MAIN },
-      }),
-    );
+    await store.update((draft) => {
+      draft.accounts = [
+        account(MAIN, "marketing", "main"),
+        account(CODEX_MAIN, "hello", "main", "codex"),
+        ...(family === "codex" ? [
+          account(CODEX_SECOND, "second", "managed", "codex"),
+          account(CODEX_THIRD, "third", "managed", "codex"),
+        ] : []),
+      ].map((entry) => StoredAccountSchema.parse(entry));
+      draft.defaults = { claude: MAIN, codex: CODEX_MAIN };
+    });
     const source = {
       ...sourceContext,
       id: AGENT,
-      provider: "claude",
+      provider: family,
       status: "idle",
       title: "Fix the build",
-      model: "claude-opus-5-5",
+      model: family === "claude" ? "claude-opus-5-5" : "gpt-5.6-sol",
       currentModeId: modeId,
       workspaceId: "ws-1",
+      cwd: root,
       archivedAt: null,
+      createdAt: "2026-09-23T06:00:00.000Z",
       lastUserMessageAt: "2026-09-23T07:00:00.000Z",
       labels: {},
     };
     const agents: Array<Record<string, unknown>> = [source];
-    const created: Array<{ agentId: string; config: { provider: string; modeId?: string }; title: string; prompt: string; labels: Record<string, string> }> = [];
+    const created: Array<{
+      agentId: string;
+      idempotencyKey: string;
+      config: { provider: string; modeId?: string };
+      title: string;
+      prompt: string;
+      labels: Record<string, string>;
+    }> = [];
+    const sent: Array<{ agentId: string; text: string; options?: { activeTurnBehavior: string; messageId: string } }> = [];
     const notes: Array<{ to: string; outcome: string; toFamily: string | null; detail: string | null; continuedIn: { agentId: string } | null }> = [];
+    const create = vi.fn(async (request: (typeof created)[number]) => {
+      created.push(request);
+      const [provider, model] = request.config.provider.split("/");
+      agents.push({
+        ...source,
+        id: request.agentId,
+        provider,
+        model,
+        status: "running",
+        title: request.title,
+        labels: request.labels,
+        createdAt: new Date().toISOString(),
+      });
+    });
+    const send = vi.fn(async (agentId: string, text: string, options?: (typeof sent)[number]["options"]) => {
+      sent.push({ agentId, text, options });
+    });
+    const refresh = vi.fn(async (id: string) => {
+      const agent = agents.find((entry) => entry.id === id);
+      return agent ? { agent } : null;
+    });
     const paseo = {
       config: { get: async () => ({ config: { providers: {} } }) },
       providers: {
@@ -391,50 +435,61 @@ describe("forking to the other provider", () => {
         listModels: async (provider: string) => ({ models: [{ id: provider === "codex" ? "gpt-5.6-sol" : "claude-opus-5-5", isDefault: true }] }),
       },
       workspaces: {
-        ref: () => ({
-          agents: {
-            create: async (request: (typeof created)[number]) => {
-              created.push(request);
-              agents.push({ id: request.agentId, provider: "codex", status: "running", title: request.title, archivedAt: null, labels: request.labels });
-            },
-          },
-        }),
+        ref: () => ({ agents: { create } }),
       },
       agents: {
-        list: async () => ({ entries: agents.map((agent) => ({ agent })), pageInfo: { hasMore: false, nextCursor: null } }),
-        ref: () => ({
-          refresh: async () => ({ agent: source }),
-          send: async () => undefined,
+        list: async (options?: { filter?: { includeArchived?: boolean } }) => ({
+          entries: agents.filter((agent) => options?.filter?.includeArchived || !agent.archivedAt).map((agent) => ({ agent })),
+          pageInfo: { hasMore: false, nextCursor: null },
+        }),
+        ref: (id: string) => ({
+          refresh: () => refresh(id),
+          send: (text: string, options?: (typeof sent)[number]["options"]) => send(id, text, options),
           timeline: {
             append: async (item: { data: (typeof notes)[number] }) => void notes.push(item.data),
             refetch: async (request: { direction: "tail"; limit: number }) => {
               historyReads.push(request);
-              return { entries: history.slice(-request.limit).map((item) => ({ item })) };
+              return { entries: history.slice(-request.limit).map((item) => ({ item, turnId: historyTurnIds.get(item) })) };
             },
           },
         }),
       },
     };
-    const service = new Service(
-      {
-        claude: {
-          ...claudeAdapter(() => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your session limit" })),
-          ...(detectLimit ? { detectLimit } : {}),
+    const newService = (stateStore: StateStore) => {
+      const service = new Service(
+        {
+          claude: {
+            ...claudeAdapter(() => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your session limit" })),
+            ...(detectLimit ? { detectLimit } : {}),
+          },
+          codex: {
+            ...claudeAdapter(() => ({ kind: "window", resetsAt: inFuture(), message: "Codex limit" })),
+            family: "codex",
+            portable: false,
+            ...(detectLimit ? { detectLimit } : {}),
+          },
         },
-        codex: { ...claudeAdapter(() => ({ kind: "window", resetsAt: null, message: "" })), family: "codex", portable: false } as FamilyAdapter,
-      },
-      store,
-      { resolve: async () => ({ claude: "claude" as const, codex: "codex" as const }) } as unknown as FamilyResolver,
-      { locate: async () => "/usr/local/bin/paseo", reopen: async () => ({ ok: true as const }) } as unknown as Reopener,
-    );
-    service.setPreferences(preferences.schema.parse({ forkOtherProvider: true }));
+        stateStore,
+        { resolve: async () => ({ claude: "claude" as const, codex: "codex" as const }) } as unknown as FamilyResolver,
+        { locate: async () => "/usr/local/bin/paseo", reopen: async () => ({ ok: true as const }) } as unknown as Reopener,
+      );
+      service.setPreferences(preferences.schema.parse({ forkOtherProvider: family === "claude" }));
+      return service;
+    };
+    const service = newService(store);
     const context = { paseo } as never;
-    const limitTurn = () =>
-      service.onTurnEnded(
-        { agent: { id: AGENT, provider: "claude" }, turnId: "t", outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never,
+    const limitTurn = (
+      turnId: string | null = "t",
+      timeline: AgentTimelineItem[] = [],
+      agentId = AGENT,
+      instance = service,
+    ) =>
+      instance.onTurnEnded(
+        { agent: agents.find((entry) => entry.id === agentId), turnId, outcome: { kind: "failed", error: { message: "limit" } }, timeline } as never,
         context,
       );
-    return { store, created, notes, limitTurn, history, historyReads, service, paseo };
+    const rebuild = () => newService(new StateStore(join(root, "state.json")));
+    return { store, created, create, send, sent, source, agents, refresh, notes, limitTurn, history, historyTurnIds, historyReads, service, paseo, rebuild };
   }
 
   it("carries the work on with the other provider, at the same permission level", async () => {
@@ -443,7 +498,7 @@ describe("forking to the other provider", () => {
     expect(created).toHaveLength(1);
     const fork = created[0];
     expect(fork?.config).toEqual({ provider: "codex/gpt-5.6-sol", modeId: "full-access" });
-    expect(fork?.title).toBe("Fix the build (continued on ChatGPT)");
+    expect(fork?.title).toBe("Fix the build (ChatGPT) (continued)");
     expect(fork?.labels).toEqual({ "zerosub.continued-from": AGENT });
     expect(fork?.prompt).toMatch(/earlier Claude Code session that stopped because every Claude account reached its usage limit/);
     expect((await store.read()).bindings[fork?.agentId ?? ""]).toMatchObject({ accountId: CODEX_MAIN, source: "thread" });
@@ -485,7 +540,7 @@ describe("forking to the other provider", () => {
     await limitTurn();
     await limitTurn();
     expect(created).toHaveLength(1);
-    expect(notes.at(-1)).toMatchObject({ outcome: "continued", continuedIn: { agentId: created[0]?.agentId } });
+    expect(notes.at(-1)).toMatchObject({ outcome: "stayed", continuedIn: { agentId: created[0]?.agentId } });
   });
 
   it("keeps concrete context limits when continuing on another provider without copying account environment", async () => {
@@ -520,6 +575,255 @@ describe("forking to the other provider", () => {
     expect(created).toHaveLength(0);
     expect(notes.at(-1)).toMatchObject({ outcome: "stayed" });
     expect(notes.at(-1)?.detail).toMatch(/no mode as careful as this agent's \(“Always Ask”\)/);
+  });
+
+  describe("continuation ownership", () => {
+    const prefix = "This input was addressed to the earlier session “Fix the build”, which this session continues.\n";
+    const userMessage = (text: string): AgentTimelineItem => ({ type: "user_message", text });
+    const codex = () => setUpFork("auto", {}, undefined, "codex");
+
+    it("queues each later failed turn once even when the source reports a different account or the plugin reloads", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+      const child = scenario.created[0]!;
+      expect(child.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(child.title).toBe("Fix the build (continued)");
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+
+      const second = [userMessage("Use the other checkout")];
+      await scenario.limitTurn("second", second);
+      await scenario.limitTurn("second", second);
+
+      await scenario.store.update((draft) => {
+        draft.sessions[AGENT] = { family: "codex", accountId: CODEX_THIRD, openedAt: new Date().toISOString() };
+      });
+      const third = userMessage("Leave the result uncommitted");
+      const later = userMessage("This belongs to a different turn");
+      scenario.history.push(third, later);
+      scenario.historyTurnIds.set(third, "third");
+      scenario.historyTurnIds.set(later, "later");
+      const rebuilt = scenario.rebuild();
+      await scenario.limitTurn("second", second, AGENT, rebuilt);
+      await scenario.limitTurn("third", [], AGENT, rebuilt);
+      await scenario.limitTurn("third", [], AGENT, rebuilt);
+
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.sent).toEqual(["Use the other checkout", "Leave the result uncommitted"].map((text) => ({
+        agentId: child.agentId,
+        text: prefix + text,
+        options: { activeTurnBehavior: "queue", messageId: expect.stringMatching(/^zerosub-forward:/) },
+      })));
+      expect(scenario.sent[0]?.options?.messageId).not.toBe(scenario.sent[1]?.options?.messageId);
+      expect(scenario.notes.at(-1)).toMatchObject({ continuedIn: { agentId: child.agentId }, detail: expect.stringContaining("already queued") });
+    });
+
+    it("uses message identity before a turn starts and hashes text when there is no identity", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+      const child = scenario.created[0]!;
+      const message = (clientMessageId: string): AgentTimelineItem => ({ type: "user_message", text: "Same text", clientMessageId });
+      await scenario.limitTurn(null, [message("submission-1")]);
+      await scenario.limitTurn(null, [message("submission-1")]);
+      await scenario.limitTurn(null, [message("submission-2")]);
+      await scenario.limitTurn(null, [userMessage("Same text")]);
+      await scenario.limitTurn(null, [userMessage("Same text")]);
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.sent.map(({ agentId, text }) => ({ agentId, text }))).toEqual(
+        Array.from({ length: 3 }, () => ({ agentId: child.agentId, text: prefix + "Same text" })),
+      );
+      expect(new Set(scenario.sent.map(({ options }) => options?.messageId)).size).toBe(3);
+    });
+
+    it("reserves one grandchild for the leaf and forwards root input to that grandchild", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+      const child = scenario.created[0]!;
+      await scenario.store.update((draft) => {
+        draft.sessions[child.agentId] = {
+          family: "codex", accountId: draft.bindings[child.agentId]!.accountId, openedAt: new Date().toISOString(),
+        };
+      });
+      await scenario.limitTurn("child-turn", [userMessage("Continue the task")], child.agentId);
+      await scenario.limitTurn("late-root", [userMessage("One more correction")]);
+      expect(scenario.created).toHaveLength(2);
+      const grandchild = scenario.created[1]!;
+      expect(grandchild.agentId).not.toBe(child.agentId);
+      expect(grandchild.labels).toEqual({ "zerosub.continued-from": child.agentId });
+      expect(scenario.sent).toEqual([{
+        agentId: grandchild.agentId,
+        text: prefix + "One more correction",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+    });
+
+    it("shares one child when a manual change races an automatic failover", async () => {
+      const scenario = await codex();
+      let releaseCreate!: () => void;
+      const allowed = new Promise<void>((resolve) => { releaseCreate = resolve; });
+      let enterCreate!: () => void;
+      const entered = new Promise<void>((resolve) => { enterCreate = resolve; });
+      const create = scenario.create.getMockImplementation()!;
+      scenario.create.mockImplementationOnce(async (request) => {
+        enterCreate();
+        await allowed;
+        await create(request);
+      });
+
+      const manual = scenario.service.setAgentAccount(scenario.paseo as never, AGENT, CODEX_THIRD);
+      await entered;
+      const auto = scenario.limitTurn("automatic", [userMessage("Finish the build")]);
+      releaseCreate();
+      const [summary] = await Promise.all([manual, auto]);
+      expect(scenario.created).toHaveLength(1);
+      const child = scenario.created[0]!;
+      expect(child.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(summary.continuedIn?.agentId).toBe(child.agentId);
+      expect((await scenario.store.read()).bindings[child.agentId]?.accountId).toBe(CODEX_THIRD);
+      expect(scenario.sent).toEqual([{
+        agentId: child.agentId,
+        text: prefix + "Finish the build",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+    });
+
+    it("retries an unacknowledged create with its original id, key and prompt", async () => {
+      const scenario = await codex();
+      let beforeCreate: StoredState | undefined;
+      scenario.create.mockImplementationOnce(async (request) => {
+        scenario.created.push(request);
+        beforeCreate = await new StateStore(join(root, "state.json")).read();
+        throw new Error("Create failed before Paseo registered the agent");
+      });
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      const child = scenario.created[0]!;
+      expect(beforeCreate?.continuations[AGENT]).toMatchObject({ agentId: child.agentId, acknowledged: false });
+      expect(beforeCreate?.bindings[child.agentId]).toBeDefined();
+
+      const rebuilt = scenario.rebuild();
+      await scenario.limitTurn("late", [userMessage("A later request")], AGENT, rebuilt);
+      expect(scenario.created).toHaveLength(2);
+      expect(scenario.created[1]).toEqual(child);
+      expect(child.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(child.prompt).toContain("Original request");
+      expect(child.prompt).not.toContain("A later request");
+      expect(scenario.sent).toEqual([{
+        agentId: child.agentId,
+        text: prefix + "A later request",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+      expect((await new StateStore(join(root, "state.json")).read()).continuations[AGENT]?.acknowledged).toBe(true);
+    });
+
+    it("adopts an existing child when the create acknowledgement was lost", async () => {
+      const scenario = await codex();
+      const create = scenario.create.getMockImplementation()!;
+      scenario.create.mockImplementationOnce(async (request) => {
+        await create(request);
+        throw new Error("Create acknowledgement lost");
+      });
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      expect((await scenario.store.read()).continuations[AGENT]?.acknowledged).toBe(false);
+      const rebuilt = scenario.rebuild();
+      await scenario.limitTurn("late", [userMessage("Please carry this on")], AGENT, rebuilt);
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.sent).toEqual([{
+        agentId: scenario.created[0]!.agentId,
+        text: prefix + "Please carry this on",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+      expect((await new StateStore(join(root, "state.json")).read()).continuations[AGENT]?.acknowledged).toBe(true);
+    });
+
+    it("retries an ambiguous queue admission with the same recipient, id and payload after reload", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      const child = scenario.created[0]!;
+      scenario.send.mockRejectedValueOnce(new Error("Queue acknowledgement lost"));
+      const late = [userMessage("New instruction")];
+      await scenario.limitTurn("late", late);
+      expect(scenario.notes.at(-1)?.detail).toContain("could not be confirmed");
+      const [recipient, text, options] = scenario.send.mock.calls[0]!;
+      expect(recipient).toBe(child.agentId);
+      expect(text).toBe(prefix + "New instruction");
+      expect(options?.activeTurnBehavior).toBe("queue");
+
+      scenario.source.title = "Renamed source";
+      const rebuilt = scenario.rebuild();
+      await scenario.limitTurn("late", late, AGENT, rebuilt);
+      await scenario.limitTurn("late", late, AGENT, rebuilt);
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.send.mock.calls).toEqual([[recipient, text, options], [recipient, text, options]]);
+    });
+
+    it("leaves the reservation alone when Paseo cannot check the child", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Original request")]);
+      const child = scenario.created[0]!;
+      scenario.refresh.mockRejectedValueOnce(new Error("Snapshot request timed out"));
+      await expect(scenario.limitTurn("late", [userMessage("New instruction")])).rejects.toThrow("Snapshot request timed out");
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.sent).toHaveLength(0);
+      expect((await scenario.store.read()).continuations[AGENT]?.agentId).toBe(child.agentId);
+    });
+
+    it("notes a missing input, queues to a closed leaf, and leaves an archived leaf alone", async () => {
+      const scenario = await codex();
+      await scenario.limitTurn("first", [userMessage("Initial task")]);
+      const child = scenario.created[0]!;
+      const leaf = scenario.agents.find((agent) => agent.id === child.agentId)!;
+      leaf.status = "closed";
+      await scenario.limitTurn("missing");
+      expect(scenario.sent).toHaveLength(0);
+      expect(scenario.notes.at(-1)?.detail).toContain("failed turn input could not be found");
+      await scenario.limitTurn("closed", [userMessage("For the closed session")]);
+
+      leaf.archivedAt = new Date().toISOString();
+      await scenario.limitTurn("archived", [userMessage("For the archived session")]);
+
+      expect(scenario.created).toHaveLength(1);
+      expect(scenario.sent).toEqual([{
+        agentId: child.agentId,
+        text: prefix + "For the closed session",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+      expect(scenario.notes.at(-1)).toMatchObject({ continuedIn: { agentId: child.agentId }, detail: expect.stringContaining("archived") });
+    });
+
+    it.each([
+      [false, true, "older"],
+      [false, false, "newer"],
+      [true, true, "newer"],
+    ])("rebuilds legacy siblings with older archived=%s and newer archived=%s", async (olderArchived, newerArchived, selected) => {
+      const scenario = await codex();
+      for (const [id, createdAt, archived] of [
+        ["older", "2026-09-23T08:00:00.000Z", olderArchived],
+        ["newer", "2026-09-23T09:00:00.000Z", newerArchived],
+      ] as const) {
+        scenario.agents.push({
+          ...scenario.source, id, title: `Legacy ${id} (continued)`, createdAt,
+          archivedAt: archived ? new Date().toISOString() : null,
+          labels: { "zerosub.continued-from": AGENT },
+        });
+      }
+
+      // Exercise the startup discovery and the lazy path when the SDK has no readiness hook.
+      if (olderArchived || newerArchived) {
+        await scenario.service.start(scenario.paseo as never);
+        expect((await scenario.store.read()).continuations[AGENT]?.agentId).toBe(selected);
+        await scenario.service.stop();
+      }
+      await scenario.limitTurn("late", [userMessage("Please check the legacy continuation")]);
+
+      const picked = scenario.agents.find((agent) => agent.id === selected)!;
+      expect((await scenario.store.read()).continuations[AGENT]).toMatchObject({ agentId: selected, acknowledged: true });
+      expect(picked.labels).toEqual({ "zerosub.continued-from": AGENT });
+      expect(scenario.created).toHaveLength(0);
+      expect(scenario.sent).toEqual(picked.archivedAt ? [] : [{
+        agentId: selected,
+        text: prefix + "Please check the legacy continuation",
+        options: { activeTurnBehavior: "queue", messageId: expect.any(String) },
+      }]);
+    });
   });
 });
 
