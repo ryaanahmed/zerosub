@@ -63,16 +63,27 @@ function fakePaseo(family: Family = "claude") {
   const notes: Array<{ from: string | null; to: string; outcome: string; detail: string | null }> = [];
   const agent = { id: AGENT, model: "claude-opus-5-5", provider: family, status: "idle", archivedAt: null, lastUserMessageAt: "2026-09-23T07:00:00.000Z" };
   const peers: Array<typeof agent> = [];
+  /** While positive, the daemon answers "Unknown agent" for AGENT, as it does mid-reload; each read uses one. */
+  const missing = { reads: 0 };
+  const unknownAgent = (id: string) => id === AGENT && missing.reads > 0;
   const paseo = {
     config: { get: async () => ({ config: { providers: {} } }) },
     agents: {
       list: async () => ({ entries: [agent, ...peers].map((entry) => ({ agent: entry })), pageInfo: { hasMore: false, nextCursor: null } }),
       ref: (id: string) => ({
-        refresh: async () => ({ agent: [agent, ...peers].find((entry) => entry.id === id) ?? agent }),
+        refresh: async () => {
+          if (unknownAgent(id)) {
+            missing.reads -= 1;
+            throw new Error(`Unknown agent: ${id}`);
+          }
+          return { agent: [agent, ...peers].find((entry) => entry.id === id) ?? agent };
+        },
         send: async (text: string) => void sent.push(text),
         timeline: {
-          append: async (item: { data: { from: string | null; to: string; outcome: string; detail: string | null } }) =>
-            void notes.push(item.data),
+          append: async (item: { data: { from: string | null; to: string; outcome: string; detail: string | null } }) => {
+            if (unknownAgent(id)) throw new Error(`Unknown agent: ${id}`);
+            notes.push(item.data);
+          },
           refetch: async (request: { direction: "tail"; limit: number }) => {
             historyReads.push(request);
             return { entries: history.slice(-request.limit).map((item) => ({ item })) };
@@ -81,7 +92,7 @@ function fakePaseo(family: Family = "claude") {
       }),
     },
   };
-  return { paseo, agent, peers, sent, notes, history, historyReads };
+  return { paseo, agent, peers, sent, notes, history, historyReads, missing };
 }
 
 interface SetUpOptions {
@@ -93,6 +104,10 @@ interface SetUpOptions {
   reload?: "works" | "fails" | "times out";
   /** Reads turns with a real detector instead of taking every failed turn for a limit. */
   detectLimit?: FamilyAdapter["detectLimit"];
+  /** How many agent reads after the reload answer "Unknown agent" while the daemon is still loading. */
+  missingAfterReload?: number;
+  /** The reload command returns only once this settles. */
+  reloadGate?: Promise<void>;
 }
 
 async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: SetUpOptions = {}) {
@@ -111,6 +126,8 @@ async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: 
     reopen: async (id: string) => {
       reopened.push(id);
       await reopenedSession(id);
+      await options.reloadGate;
+      fake.missing.reads = options.missingAfterReload ?? 0;
       if (options.reload === "fails") {
         return { ok: false as const, error: "Timed out closing previous session during refresh", timedOut: false };
       }
@@ -132,6 +149,7 @@ async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: 
     store,
     families as unknown as FamilyResolver,
     reopener as unknown as Reopener,
+    { attempts: 3, intervalMs: 0 },
   );
   const limitTurn = () =>
     service.onTurnEnded(
@@ -270,6 +288,71 @@ describe("failover", () => {
     );
     await limitTurn();
     expect((await store.read()).sessions[AGENT]?.accountId).toBe(HELLO);
+  });
+
+  it("reports a slow reload switched once the agent comes back during the check", async () => {
+    const openedAt = "2026-09-23T07:00:00.000Z";
+    const { store, notes, limitTurn } = await setUp(
+      {
+        accounts: [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never,
+        defaults: { claude: MAIN, codex: null },
+        sessions: { [AGENT]: { accountId: MAIN, family: "claude", openedAt } },
+      },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your weekly limit" }),
+      { reload: "times out", missingAfterReload: 2 },
+    );
+    await limitTurn();
+    const session = (await store.read()).sessions[AGENT];
+    expect(session?.accountId).toBe(HELLO);
+    expect(session?.openedAt).not.toBe(openedAt);
+    expect(notes.at(-1)).toMatchObject({ from: "marketing", to: "hello", outcome: "switched" });
+  });
+
+  it("reports a reload that never comes back as pending, keeping its record, without a timeline error", async () => {
+    const { store, notes, limitTurn } = await setUp(
+      {
+        accounts: [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never,
+        defaults: { claude: MAIN, codex: null },
+        sessions: { [AGENT]: { accountId: MAIN, family: "claude", openedAt: "2026-09-23T07:00:00.000Z" } },
+      },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "You've hit your weekly limit" }),
+      { reload: "times out", missingAfterReload: Number.POSITIVE_INFINITY },
+    );
+    await expect(limitTurn()).resolves.toBeUndefined();
+    expect((await store.read()).sessions[AGENT]?.accountId).toBe(HELLO);
+    expect(notes).toHaveLength(0); // the daemon does not know the agent, so its note is dropped
+  });
+});
+
+describe("switching by hand", () => {
+  const accounts = [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never;
+
+  it("answers before a slow reload finishes and notes the switch when it does", async () => {
+    let finishReload!: () => void;
+    const reloadGate = new Promise<void>((resolve) => (finishReload = resolve));
+    const { service, paseo, store, notes, reopened } = await setUp(
+      { accounts, defaults: { claude: MAIN, codex: null }, sessions: { [AGENT]: { accountId: MAIN, family: "claude", openedAt: "2026-09-23T07:00:00.000Z" } } },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "unused" }),
+      { reloadGate },
+    );
+    const summary = await service.setAgentAccount(paseo as never, AGENT, HELLO);
+    expect(summary).toMatchObject({ reopened: [], failed: [], pending: [AGENT] });
+    expect(notes).toHaveLength(0);
+    expect((await store.read()).bindings[AGENT]?.accountId).toBe(HELLO);
+
+    finishReload();
+    await vi.waitFor(() => expect(notes.at(-1)).toMatchObject({ from: "marketing", to: "hello", reason: "manual", outcome: "switched" }));
+    expect(reopened).toEqual([AGENT]);
+  });
+
+  it("notes a pending switch when the reload it started fails", async () => {
+    const { service, paseo, notes } = await setUp(
+      { accounts, defaults: { claude: MAIN, codex: null }, sessions: { [AGENT]: { accountId: MAIN, family: "claude", openedAt: "2026-09-23T07:00:00.000Z" } } },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "unused" }),
+      { reload: "fails" },
+    );
+    expect((await service.setAgentAccount(paseo as never, AGENT, HELLO)).pending).toEqual([AGENT]);
+    await vi.waitFor(() => expect(notes.at(-1)).toMatchObject({ to: "hello", reason: "manual", outcome: "pending" }));
   });
 });
 

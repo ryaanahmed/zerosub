@@ -69,4 +69,24 @@ describe("provider session reload", () => {
     });
     expect(await reopenerFor("win32", launcher).reopen("agent-id")).toEqual({ ok: false, error: "timed out", timedOut: true });
   });
+
+  it("treats the CLI giving up on the daemon's answer as a reload that may still finish", async () => {
+    vi.mocked(execFile).mockImplementation((...args: any[]) => {
+      args[3](Object.assign(new Error("Command failed: paseo agent reload"), { killed: false, code: 1 }), "", "Timeout waiting for message (60000ms)\n");
+      return {} as any;
+    });
+    expect(await reopenerFor("linux", "/usr/bin/paseo").reopen("agent-id")).toEqual({
+      ok: false,
+      error: "Timeout waiting for message (60000ms)",
+      timedOut: true,
+    });
+  });
+
+  it("keeps an ordinary CLI error a failure", async () => {
+    vi.mocked(execFile).mockImplementation((...args: any[]) => {
+      args[3](Object.assign(new Error("Command failed"), { killed: false, code: 1 }), "", "Unknown agent: agent-id\n");
+      return {} as any;
+    });
+    expect(await reopenerFor("linux", "/usr/bin/paseo").reopen("agent-id")).toMatchObject({ ok: false, timedOut: false });
+  });
 });

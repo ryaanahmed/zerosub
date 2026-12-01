@@ -48,6 +48,8 @@ export const ReopenSummarySchema = z.object({
   /** Busy agents move when their current turn ends. */
   deferred: z.array(z.string()),
   failed: z.array(z.object({ agentId: z.string(), error: z.string() })),
+  /** Agents whose reload is still running; each one's timeline notes the outcome when it settles. */
+  pending: z.array(z.string()).default([]),
   /** A conversation that could not move in place and continues in this new agent instead. */
   continuedIn: z.object({ agentId: z.string(), title: z.string() }).nullable().default(null),
 });

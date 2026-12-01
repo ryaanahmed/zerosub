@@ -43,15 +43,23 @@ export class Reopener {
         command,
         args,
         { timeout: 90_000, maxBuffer: 1024 * 1024, env: process.env },
-        (error, _stdout, stderr) => {
+        (error, stdout, stderr) => {
           if (!error) return resolve({ ok: true });
           const detail = `${stderr || error.message}`.trim().split("\n").slice(-3).join(" ");
-          resolve({ ok: false, error: explainFailure(detail), timedOut: error.killed === true });
+          // Either we stopped the command, or the CLI itself stopped waiting for the daemon's answer.
+          const timedOut = error.killed === true || CLI_WAIT_TIMEOUT.test(`${stdout}\n${stderr}\n${error.message}`);
+          resolve({ ok: false, error: explainFailure(detail), timedOut });
         },
       );
     });
   }
 }
+
+/**
+ * What the CLI prints when it gives up waiting for the daemon's reply ("Timeout waiting for message
+ * (60000ms)"). The daemon carries on with the reload, so this is not a failure yet.
+ */
+const CLI_WAIT_TIMEOUT = /Timeout waiting for message/i;
 
 function explainFailure(detail: string): string {
   if (/transport closed|cannot connect|cannot reach|password|unauthori[sz]ed|DAEMON_NOT_RUNNING/i.test(detail)) {

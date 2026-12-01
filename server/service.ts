@@ -143,8 +143,14 @@ function isLive(status: string): boolean {
 }
 
 function emptySummary(): ReopenSummary {
-  return { reopened: [], deferred: [], failed: [], continuedIn: null };
+  return { reopened: [], deferred: [], failed: [], pending: [], continuedIn: null };
 }
+
+/**
+ * How long to keep checking on a reload the command-line tool stopped waiting for. A session with a
+ * long history can take minutes to reload, and the daemon may not know the agent for part of that.
+ */
+const RELOAD_CHECK = { attempts: 36, intervalMs: 5_000 };
 
 export class Service {
   private paseo: PaseoApi | null = null;
@@ -160,6 +166,8 @@ export class Service {
   private readonly deferred = new Map<string, SwitchRow | null>();
   /** Agents in the middle of a failover, so nothing else moves them at the same time. */
   private readonly switching = new Set<string>();
+  /** Agents whose user-requested reload runs on after the request was answered. */
+  private readonly reloading = new Set<string>();
   private readonly unavailableTurns = new Map<string, Promise<void>>();
   /** Serialize edge changes with delivery so a forward sees the current leaf. */
   private readonly continuationLock = new Mutex();
@@ -188,6 +196,7 @@ export class Service {
     private readonly store = new StateStore(),
     private readonly families = new FamilyResolver(),
     private readonly reopener = new Reopener(),
+    private readonly reloadCheck = RELOAD_CHECK,
   ) {}
 
   setPreferences(prefs: Preferences): void {
@@ -1312,6 +1321,18 @@ export class Service {
     row: SwitchRow | null = null,
     settle = false,
   ): Promise<ReopenOutcome> {
+    const ready = await this.readyToReopen(paseo, agentId, row, settle);
+    if (ready !== "ready") return ready;
+    return this.reload(paseo, agentId);
+  }
+
+  /** Whether an agent can reload now; otherwise the outcome it gets instead (a busy one is deferred). */
+  private async readyToReopen(
+    paseo: PaseoApi,
+    agentId: string,
+    row: SwitchRow | null,
+    settle: boolean,
+  ): Promise<ReopenOutcome | "ready"> {
     let info = await agentInfo(paseo, agentId);
     for (let attempt = 0; settle && info && attempt < 20 && (info.status === "running" || info.status === "initializing"); attempt += 1) {
       await delay(300);
@@ -1336,23 +1357,51 @@ export class Service {
       }
       return "closed";
     }
+    return "ready";
+  }
+
+  /** Runs `paseo agent reload` and settles what happened, checking on one that ran out of time. */
+  private async reload(paseo: PaseoApi, agentId: string): Promise<"reopened" | "failed"> {
     const before = (await this.store.read()).sessions[agentId];
     const result = await this.reopener.reopen(agentId);
-    if (!result.ok) {
+    if (result.ok) return "reopened";
+
+    // Paseo asks for the new session's environment before it closes the old one, so a failed reload
+    // has still recorded a session that never opened. Put the earlier record back.
+    if (!result.timedOut) {
       console.warn(`[ZeroSub] could not reopen ${agentId}: ${result.error}`);
-      // Paseo asks for the new session's environment before it closes the old one, so a failed reload
-      // has still recorded a session that never opened. One that ran out of time may yet open.
-      if (!result.timedOut) {
-        await this.store.update((draft) => {
-          const recorded = draft.sessions[agentId];
-          if (!recorded || recorded.openedAt === before?.openedAt) return;
-          if (before) draft.sessions[agentId] = before;
-          else delete draft.sessions[agentId];
-        });
-      }
+      await this.store.update((draft) => {
+        const recorded = draft.sessions[agentId];
+        if (!recorded || recorded.openedAt === before?.openedAt) return;
+        if (before) draft.sessions[agentId] = before;
+        else delete draft.sessions[agentId];
+      });
       return "failed";
     }
-    return "reopened";
+
+    // One that ran out of time may still finish: keep its record and look again until it does.
+    console.log(`[ZeroSub] reload of ${agentId} is still running (${result.error}); checking on it`);
+    if (await this.reloadFinished(paseo, agentId, before?.openedAt)) {
+      console.log(`[ZeroSub] reload of ${agentId} finished`);
+      return "reopened";
+    }
+    console.warn(`[ZeroSub] could not confirm the reload of ${agentId}; it switches when its session next starts`);
+    return "failed";
+  }
+
+  /**
+   * Polls a bounded number of times for the agent to be back, live, on a session opened after
+   * `openedBefore`. The daemon may answer "unknown agent" while it is still loading the history.
+   */
+  private async reloadFinished(paseo: PaseoApi, agentId: string, openedBefore: string | undefined): Promise<boolean> {
+    for (let attempt = 0; attempt < this.reloadCheck.attempts; attempt += 1) {
+      await delay(this.reloadCheck.intervalMs);
+      const info = await agentInfo(paseo, agentId);
+      if (!info || (info.status !== "idle" && info.status !== "running")) continue;
+      const session = (await this.store.read()).sessions[agentId];
+      if (session && session.openedAt !== openedBefore) return true;
+    }
+    return false;
   }
 
   /**
@@ -1370,24 +1419,8 @@ export class Service {
     const families = await this.families.resolve(paseo);
     for (const agent of await this.liveAgents(paseo, agentIds)) {
       const agentId = agent.id;
-      const family = families[agent.provider];
-      if (!family || this.switching.has(agentId)) continue;
-      const current = this.runningOn(state, agentId, family);
-      const target = this.targetFor(state, agentId, family, agent.model);
-      if (!current || !target || target === current) continue;
-      const row: SwitchRow = {
-        family,
-        from: findAccount(state, current)?.label ?? fromLabels.get(current) ?? null,
-        to: findAccount(state, target)?.label ?? target,
-        reason,
-        resetsAt: null,
-        continued: false,
-        continuedIn: null,
-        toFamily: null,
-        outcome: "switched",
-        detail: null,
-        at: new Date().toISOString(),
-      };
+      const row = this.switchRow(state, families, agent, reason, fromLabels);
+      if (!row) continue;
       const outcome = await this.reopenAgent(paseo, agentId, row);
       if (outcome === "reopened") {
         summary.reopened.push(agentId);
@@ -1395,6 +1428,69 @@ export class Service {
       } else if (outcome === "deferred") summary.deferred.push(agentId);
       else if (outcome === "failed") summary.failed.push({ agentId, error: "Reload failed" });
     }
+    return summary;
+  }
+
+  /** The note for moving an agent to the account it is routed to now, or null when it needs no move. */
+  private switchRow(
+    state: StoredState,
+    families: Record<string, Family>,
+    agent: AgentInfo,
+    reason: SwitchRow["reason"],
+    fromLabels: ReadonlyMap<string, string> = new Map(),
+  ): SwitchRow | null {
+    const family = families[agent.provider];
+    if (!family || this.switching.has(agent.id) || this.reloading.has(agent.id)) return null;
+    const current = this.runningOn(state, agent.id, family);
+    const target = this.targetFor(state, agent.id, family, agent.model);
+    if (!current || !target || target === current) return null;
+    return {
+      family,
+      from: findAccount(state, current)?.label ?? fromLabels.get(current) ?? null,
+      to: findAccount(state, target)?.label ?? target,
+      reason,
+      resetsAt: null,
+      continued: false,
+      continuedIn: null,
+      toFamily: null,
+      outcome: "switched",
+      detail: null,
+      at: new Date().toISOString(),
+    };
+  }
+
+  /**
+   * Moves one agent to the account the user just picked. The daemon cuts a plugin request at 30 s and
+   * a long session can take minutes to reload, so this answers once the reload has started and adds
+   * the timeline note when it settles.
+   */
+  private async switchByHand(paseo: PaseoApi, agentId: string): Promise<ReopenSummary> {
+    const summary = emptySummary();
+    const state = await this.store.read();
+    const families = await this.families.resolve(paseo);
+    const [agent] = await this.liveAgents(paseo, [agentId]);
+    const row = agent ? this.switchRow(state, families, agent, "manual") : null;
+    if (!row) return summary;
+    const ready = await this.readyToReopen(paseo, agentId, row, false);
+    if (ready === "deferred") summary.deferred.push(agentId);
+    if (ready !== "ready") return summary;
+
+    this.reloading.add(agentId);
+    summary.pending.push(agentId);
+    void this.reload(paseo, agentId)
+      .then(async (outcome) => {
+        if (outcome === "reopened") {
+          await this.appendRow(paseo, agentId, await this.landed(row, agentId));
+          return;
+        }
+        await this.appendRow(paseo, agentId, {
+          ...row,
+          outcome: "pending",
+          detail: "Its session could not be reloaded now, so it moves when the session next starts.",
+        });
+      })
+      .catch((error: unknown) => log(`could not switch ${agentId}`, error))
+      .finally(() => this.reloading.delete(agentId));
     return summary;
   }
 
@@ -1711,7 +1807,7 @@ export class Service {
       if (accountId) draft.bindings[agentId] = { accountId, source: adapter.portable ? "user" : "thread", at: new Date().toISOString() };
       else delete draft.bindings[agentId];
     });
-    return this.reconcile(paseo, "manual", [agentId]);
+    return this.switchByHand(paseo, agentId);
   }
 
   async rename(accountId: string, label: string): Promise<void> {
