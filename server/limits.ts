@@ -3,6 +3,7 @@ import type { LimitHit, LimitKind, TurnEvent } from "./adapter";
 
 /**
  * Claude Code's exact wording for hard limits (2.1.x templates: `You've hit your ${limit}${suffix}`),
+ * including the hour-window form ("You've hit your 5-hour limit · resets 9:20pm (Europe/London)"),
  * plus the legacy `Claude AI usage limit reached|<epoch>`. Each must be followed by the CLI's own
  * separator (" · …", ".") or end the line, so prose like "You've hit your GitHub API rate limit"
  * never matches. Warnings ("You've used 80%…") and capacity 429s ("…not your usage limit") are
@@ -11,7 +12,7 @@ import type { LimitHit, LimitKind, TurnEvent } from "./adapter";
 const END = String.raw`(?=\s*(?:·|\.|$))`;
 const APOSTROPHE = "['’]";
 const CLAUDE_LIMITS: ReadonlyArray<{ pattern: RegExp; kind: LimitKind }> = [
-  { pattern: new RegExp(`^You${APOSTROPHE}ve hit your (?:session |weekly |Opus |Sonnet |Fable )?limit${END}`, "i"), kind: "window" },
+  { pattern: new RegExp(`^You${APOSTROPHE}ve hit your (?:session |weekly |Opus |Sonnet |Fable |\\d{1,3}-hour )?limit${END}`, "i"), kind: "window" },
   { pattern: new RegExp(`^You${APOSTROPHE}ve reached your (?:Fable|Opus|Sonnet|Haiku)(?: [\\w.]{1,10})? limit${END}`), kind: "window" },
   { pattern: /Claude AI usage limit reached\|\d{9,}/, kind: "window" },
   {

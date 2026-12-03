@@ -80,6 +80,7 @@ describe("detectClaudeLimit", () => {
       "You've hit your limit · resets 3pm (Asia/Kolkata)",
       "You’ve hit your session limit · resets 3pm (Asia/Kolkata) · progress saved",
       "You've hit your Sonnet limit · resets Sep 25, 3pm (UTC)",
+      "You've hit your 1-hour limit.",
     ];
     for (const text of windows) {
       expect(detectClaudeLimit({ outcome: completed, timeline: turn(text) }, NOW)?.kind).toBe("window");
@@ -98,11 +99,24 @@ describe("detectClaudeLimit", () => {
     }
   });
 
+  it("recognises the hour-window notice and reads its reset", () => {
+    // Claude Code's wording on 2 December 2026; 9:20pm BST on 23 September is 20:20 UTC.
+    const hit = detectClaudeLimit(
+      { outcome: completed, timeline: turn("You've hit your 5-hour limit · resets 9:20pm (Europe/London)") },
+      NOW,
+    );
+    expect(hit?.kind).toBe("window");
+    expect(hit?.resetsAt).toBe("2026-09-23T20:20:00.000Z");
+    expect(hit?.model).toBeUndefined();
+  });
+
   it("does not mistake ordinary replies for limits", () => {
     const replies = [
       "You've hit your GitHub API rate limit. Wait an hour and try again.",
       "You've reached your free tier limit on Vercel. Upgrade to deploy more.",
       "You've hit your session limit is what users will see after this change.",
+      "You've hit your 5-hour limit is the new notice text.",
+      "You've hit your API 5-hour limit. Wait and try again.",
     ];
     for (const text of replies) {
       expect(detectClaudeLimit({ outcome: completed, timeline: turn(text) }, NOW)).toBeNull();
