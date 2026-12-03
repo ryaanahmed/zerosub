@@ -1622,6 +1622,11 @@ export class Service {
       // The provider reports grants per account. Ignore stale or expired offers when advising a spend.
       const age = now - Date.parse(reading?.fetchedAt ?? "");
       if (account.signedIn && reading && !reading.cached && !reading.error && age >= -30_000 && age <= USAGE_IDLE_MS + USAGE_BUSY_MS) {
+        if (reading.resetBalanceHidden) {
+          row.resetBalanceHidden = true;
+          row.resetEligible = false;
+          return row;
+        }
         const offer = reading.resets;
         const expiresAt = offer?.expiresAt ?? null;
         const available = offer && (!expiresAt || Date.parse(expiresAt) > now) ? offer.available : 0;

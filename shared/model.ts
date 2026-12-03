@@ -43,6 +43,7 @@ export const UsageSchema = z.object({
   error: z.string().nullable(),
   /** Read from the CLI's own cache rather than the provider, so possibly out of date. */
   cached: z.boolean().default(false),
+  resetBalanceHidden: z.literal(true).optional(),
   /** Banked resets, when the provider reports any. */
   resets: ResetOfferSchema.nullable().default(null),
 });

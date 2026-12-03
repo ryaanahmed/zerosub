@@ -321,6 +321,24 @@ describe("zerosub.usage", () => {
     }
   });
 
+  it("omits a hidden reset balance from totals and reports it with advice", async () => {
+    const { service, paseo } = await setUp(
+      { accounts: [StoredAccountSchema.parse(account(MAIN, "Main", "main"))] },
+      () => ({ kind: "window", resetsAt: inFuture(), message: "limit" }),
+      { usage: async () => ({
+        windows: [], fetchedAt: new Date().toISOString(), cached: false, error: null, resets: null, resetBalanceHidden: true,
+      }) },
+    );
+    try {
+      const detailed = await service.usageView(paseo as never, undefined, true, true);
+      expect(getUsage.output.parse(detailed).accounts[0]).toMatchObject({ resetBalanceHidden: true, resetEligible: false });
+      expect(detailed.bankedResets).toEqual([]);
+      expect((await service.usageView(paseo as never)).accounts[0]).not.toHaveProperty("resetBalanceHidden");
+    } finally {
+      await service.stop();
+    }
+  });
+
   it("keeps Codex credits visible while an account has room and skips expired offers", async () => {
     const expiresAt = inFuture();
     const at = new Date().toISOString();

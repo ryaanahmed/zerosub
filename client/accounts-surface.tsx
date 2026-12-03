@@ -402,6 +402,7 @@ function AccountCard({
           <Text style={text.small}>{account.usage?.error ?? summary ?? "Checking usage…"}</Text>
         )}
         {!signedOut && windows.length > 0 && account.usage?.error ? <Text style={text.small}>{account.usage.error}</Text> : null}
+        {!signedOut && account.usage?.resetBalanceHidden ? <Text style={text.small}>Claude hides the reset balance here. Check Settings › Usage in Claude on web, desktop, or mobile.</Text> : null}
         {!signedOut && resets?.blockedReason ? <Text style={text.small}>{resets.blockedReason}</Text> : null}
       </View>
 

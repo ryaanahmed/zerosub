@@ -116,7 +116,8 @@ export class ClaudeAdapter implements FamilyAdapter {
           const body = (await response.json()) as { cedar_ember?: unknown };
           const windows = parseUsage(body);
           this.noteResetStatus(home, body.cedar_ember);
-          return { fetchedAt, windows, error: null, cached: false, resets: parseClaudeResets(body.cedar_ember).offer };
+          const { offer, resetBalanceHidden } = parseClaudeResets(body.cedar_ember);
+          return { fetchedAt, windows, error: null, cached: false, resets: offer, resetBalanceHidden };
         }
         // Anthropic rate-limits this endpoint (Claude Code and Paseo read it too). Wait as long as it
         // asks; meanwhile the last reading stays up, or Claude Code's own cached copy if it's newer.
@@ -191,12 +192,13 @@ export class ClaudeAdapter implements FamilyAdapter {
     } catch (error) {
       return { outcome: "error", message: `Couldn't check the account's resets: ${describe(error)}`, left: null };
     }
-    if (!status.offer || !status.nextGrantId) return { outcome: "none", message: "No banked resets left on this account.", left: 0 };
+    if (status.resetBalanceHidden) return { outcome: "unavailable", message: "Check Settings > Usage in Claude for your limit resets.", left: null };
+    if (!status.offer) return { outcome: "none", message: "No banked resets left on this account.", left: 0 };
     if (options.onlyAtLimit && !status.atLimit) {
       // Something refilled the account since the limit hit, e.g. another host sharing it spent a reset.
       return { outcome: "not_limited", message: "Claude says this account has room again, so the reset was kept.", left: status.offer.available };
     }
-    if (!status.offer.usableNow) {
+    if (!status.offer.usableNow || !status.nextGrantId) {
       return {
         outcome: "unavailable",
         message: status.offer.blockedReason ?? "The reset can't be used right now.",

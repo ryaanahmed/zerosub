@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseClaudeResets, readClaimReply } from "./claude-resets";
+import { describeResetBlock, parseClaudeResets, readClaimReply } from "./claude-resets";
 import { parseResetCredits, readConsumeReply } from "./codex";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -34,6 +34,20 @@ describe("Claude banked resets", () => {
       refills: ["5-hour", "weekly"],
       label: "Limit reset",
     });
+  });
+
+  it("separates a hidden balance from visible grants on a restricted surface", () => {
+    const block = { eligible: false, ineligible_reason: "surface", grants: [] };
+    expect(parseClaudeResets(block)).toMatchObject({ resetBalanceHidden: true, offer: null });
+    expect(describeResetBlock(block)).toContain("balance hidden");
+    const visible = { ...block, grants: [grant({ type: "weekly", gives_back_weekly: true })] };
+    expect(parseClaudeResets(visible).offer).toMatchObject({
+      available: 2, usableNow: false, label: "Fable reset", refills: ["5-hour", "Fable weekly"],
+      blockedReason: "This reset can't be used from Claude Code.",
+    });
+    expect(describeResetBlock(visible)).toContain("2 reset(s) left");
+    const weekly = grant({ label: "", type: "weekly", gives_back_weekly: false, clears: ["seven_day"] });
+    expect(parseClaudeResets({ eligible: true, grants: [weekly] }).offer).toMatchObject({ label: "Weekly reset", refills: ["weekly"] });
   });
 
   it("explains why a reset can't be used yet", () => {

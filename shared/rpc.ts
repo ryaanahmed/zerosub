@@ -17,6 +17,7 @@ const UsageViewSchema = z.object({
     limitedUntil: z.string().nullable().optional(),
     modelLimits: z.partialRecord(z.enum(["fable", "opus", "sonnet", "haiku"]), z.object({ until: z.string() })).optional(),
     liveAgentCount: z.number().int().nonnegative().optional(),
+    resetBalanceHidden: z.literal(true).optional(),
     resetEligible: z.boolean().optional(),
     resetExpiresAt: z.string().nullable().optional(),
     usage: z.object({

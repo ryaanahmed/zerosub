@@ -72,12 +72,16 @@ function parseGrant(value: unknown): Grant | null {
   if (!isObject(value) || typeof value.id !== "string" || !GRANT_ID.test(value.id)) return null;
   const left = value.resets_left;
   if (typeof left !== "number" || !Number.isInteger(left) || left < 0) return null;
+  // A Fable reset returns only the weekly usage spent on Fable.
+  const fable = value.gives_back_weekly === true;
+  const clears = limitTypes(value.clears);
+  const typeLabel = value.type === "weekly" ? "Weekly reset" : value.type === "session" ? "5-hour reset" : value.type === "full" ? "Full reset" : "";
   return {
     id: value.id,
-    label: typeof value.label === "string" ? value.label : "",
+    label: fable ? "Fable reset" : (typeof value.label === "string" && value.label.trim()) || typeLabel,
     resetsLeft: left,
     endsAt: isoTime(value.ends_at),
-    clears: limitTypes(value.clears),
+    clears: fable ? [...clears.filter((limit) => limit !== "seven_day"), "seven_day_overage_included"] : clears,
     paused: value.paused === true,
     usableNow: value.usable_now === true,
     useRequiresLimit: value.use_requires_limit !== false,
@@ -86,6 +90,7 @@ function parseGrant(value: unknown): Grant | null {
 }
 
 export interface ClaudeResetStatus {
+  resetBalanceHidden?: true;
   offer: ResetOffer | null;
   /** The grant the server will accept next; claims for any other grant are refused. */
   nextGrantId: string | null;
@@ -93,12 +98,15 @@ export interface ClaudeResetStatus {
   atLimit: boolean;
 }
 
-/** Reads the `cedar_ember` block. `offer` is null when nothing is banked. */
+/** Reads the `cedar_ember` block. `offer` is null when the reply exposes no balance. */
 export function parseClaudeResets(block: unknown, now: number = Date.now()): ClaudeResetStatus {
   if (!isObject(block)) return { offer: null, nextGrantId: null, atLimit: false };
   const atLimit = block.at_limit === true;
   const grants = (Array.isArray(block.grants) ? block.grants : []).map(parseGrant).filter((grant): grant is Grant => grant !== null);
   const available = grants.reduce((sum, grant) => sum + grant.resetsLeft, 0);
+  if (available === 0 && block.eligible === false && block.ineligible_reason === "surface") {
+    return { resetBalanceHidden: true, offer: null, nextGrantId: null, atLimit };
+  }
   if (available === 0) return { offer: null, nextGrantId: null, atLimit };
 
   const nextId = typeof block.next_grant_id === "string" && grants.some((grant) => grant.id === block.next_grant_id) ? block.next_grant_id : null;
@@ -149,6 +157,9 @@ export function describeResetBlock(block: unknown): string {
   const eligibility = block.eligible === true ? "eligible" : `not eligible (${String(block.ineligible_reason ?? "unknown")})`;
   const props = isObject(block.event_props) ? block.event_props : {};
   const seenAs = [props.surface, props.tier].filter((value) => typeof value === "string").join("/");
+  if (block.eligible === false && block.ineligible_reason === "surface" && left === 0) {
+    return `${eligibility}, balance hidden on this surface${seenAs ? ` [seen as ${seenAs}]` : ""}`;
+  }
   return `${eligibility}, ${grants} grant(s), ${left} reset(s) left${block.at_limit === true ? ", at a limit" : ""}${
     seenAs ? ` [seen as ${seenAs}]` : ""
   }`;
