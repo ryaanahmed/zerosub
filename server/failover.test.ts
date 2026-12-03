@@ -179,8 +179,15 @@ describe("zerosub.usage", () => {
       cached: true,
       resets: null,
     };
-    const usage = vi.fn<FamilyAdapter["usage"]>().mockResolvedValue(reading);
-    const { service, store, paseo, agent, missing } = await setUp(
+    const readAt = new Date().toISOString();
+    const offer = {
+      available: 2, usableNow: true, blockedReason: "Private provider reason",
+      expiresAt: resetsAt, refills: ["weekly"], label: "Private provider label",
+    };
+    const usage = vi.fn<FamilyAdapter["usage"]>()
+      .mockResolvedValue({ ...reading, windows: reading.windows.slice(0, 1), fetchedAt: readAt, error: null, cached: false, resets: offer })
+      .mockResolvedValueOnce(reading);
+    const { service, store, paseo, agent, peers, missing } = await setUp(
       {
         accounts: [
           StoredAccountSchema.parse(account(MAIN, " Work ", "main")),
@@ -190,6 +197,11 @@ describe("zerosub.usage", () => {
             organization: "Private organization",
             home: join(root, "private-home"),
             limitedUntil: resetsAt,
+            modelLimits: {
+              fable: { until: resetsAt, at, source: "notice" },
+              opus: { until: inPast(), at, source: "usage" },
+              "private-scope": { until: resetsAt, at, source: "notice" },
+            },
           }),
         ],
         bindings: { [AGENT]: { accountId: MAIN, source: "user", at } },
@@ -217,6 +229,7 @@ describe("zerosub.usage", () => {
       },
     );
     try {
+      const clock = vi.spyOn(Date, "now");
       expect(await service.startLogin("claude", "code", HELLO)).toMatchObject({
         step: "waiting",
         userCode: "FIXTURE-CODE",
@@ -251,6 +264,25 @@ describe("zerosub.usage", () => {
       expect(list).not.toHaveBeenCalled();
       expect(usage).toHaveBeenCalledTimes(1);
 
+      peers.push({ ...agent, id: "active", status: "running" }, { ...agent, id: "closed", status: "closed" });
+      const detailedInput = getUsage.input.parse({ agentId: AGENT, includeAdvice: true });
+      const detailed = await service.usageView(paseo as never, detailedInput.agentId, detailedInput.refreshUsage, detailedInput.includeAdvice);
+      expect(detailed).toStrictEqual({
+        accounts: [
+          { ...result.accounts[0], limitedUntil: null, modelLimits: {}, liveAgentCount: 1 },
+          {
+            ...result.accounts[1], limitedUntil: resetsAt, liveAgentCount: 1,
+            modelLimits: { fable: { until: resetsAt } },
+          },
+        ],
+        currentAccountId: HELLO,
+        bankedResets: [],
+      });
+      expect(getUsage.output.parse(detailed)).toStrictEqual(detailed);
+      expect(update).not.toHaveBeenCalled();
+      expect(list).toHaveBeenCalledTimes(1);
+      expect(usage).toHaveBeenCalledTimes(1);
+
       missing.reads = 1;
       expect((await service.usageView(paseo as never, AGENT)).currentAccountId).toBeNull();
       agent.status = "closed";
@@ -262,6 +294,61 @@ describe("zerosub.usage", () => {
       expect(usage).toHaveBeenCalledTimes(3);
       expect(usage).toHaveBeenCalledWith(null, { renewLogin: true });
       expect(usage).toHaveBeenCalledWith(join(root, "private-home"), { renewLogin: true });
+
+      clock.mockReturnValue(Date.now() + 4_000);
+      const withOffers = await service.usageView(paseo as never, undefined, false, true);
+      expect(withOffers).toStrictEqual({
+        accounts: [
+          {
+            ...refreshed.accounts[0], limitedUntil: null, modelLimits: {}, liveAgentCount: 1,
+            resetEligible: true, resetExpiresAt: resetsAt,
+            usage: { ...refreshed.accounts[0]?.usage, readAt },
+          },
+          {
+            ...refreshed.accounts[1], limitedUntil: resetsAt, liveAgentCount: 0,
+            modelLimits: { fable: { until: resetsAt } },
+            resetEligible: true, resetExpiresAt: resetsAt,
+            usage: { ...refreshed.accounts[1]?.usage, readAt },
+          },
+        ],
+        currentAccountId: null,
+        bankedResets: [{ family: "claude", available: 4, expiresAt: resetsAt }],
+      });
+      expect(getUsage.output.parse(withOffers)).toStrictEqual(withOffers);
+    } finally {
+      vi.restoreAllMocks();
+      await service.stop();
+    }
+  });
+
+  it("keeps Codex credits visible while an account has room and skips expired offers", async () => {
+    const expiresAt = inFuture();
+    const at = new Date().toISOString();
+    const read = (usedPercent: number, expiry: string): UsageRead => ({
+      fetchedAt: at,
+      windows: [{ id: "secondary", label: "Weekly", usedPercent, resetsAt: expiresAt }],
+      resets: {
+        available: 1, usableNow: true, blockedReason: null, expiresAt: expiry, refills: ["weekly"], label: null,
+      },
+      cached: false,
+      error: null,
+    });
+    const { service, paseo } = await setUp(
+      { accounts: [
+        StoredAccountSchema.parse(account(MAIN_ACCOUNT_ID.codex, "Main", "main", "codex")),
+        StoredAccountSchema.parse(account("codex-expired", "Expired", "managed", "codex")),
+      ] },
+      () => ({ kind: "window", resetsAt: expiresAt, message: "limit" }),
+      { family: "codex", usage: async (home) => home === null ? read(50, expiresAt) : read(100, inPast()) },
+    );
+    try {
+      const result = await service.usageView(paseo as never, undefined, true, true);
+      expect(result.bankedResets).toEqual([{ family: "codex", available: 1, expiresAt }]);
+      expect(result.accounts.map(({ status, resetEligible, resetExpiresAt }) => ({ status, resetEligible, resetExpiresAt })))
+        .toEqual([
+          { status: "ready", resetEligible: false, resetExpiresAt: expiresAt },
+          { status: "limited", resetEligible: false, resetExpiresAt: null },
+        ]);
     } finally {
       await service.stop();
     }

@@ -74,9 +74,9 @@ export default function contribute(server: ServerContext) {
   });
 
   server.handle(getState, ({ refreshUsage }, { paseo }) => service.view(paseo, refreshUsage));
-  server.handle(getUsage, async ({ agentId, refreshUsage }, { paseo }) => {
+  server.handle(getUsage, async ({ agentId, refreshUsage, includeAdvice }, { paseo }) => {
     try {
-      return await service.usageView(paseo, agentId, refreshUsage);
+      return await service.usageView(paseo, agentId, refreshUsage, includeAdvice);
     } catch {
       // File and provider errors can contain private account details.
       throw new Error("Could not read ZeroSub usage.");

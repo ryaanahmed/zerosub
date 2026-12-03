@@ -14,7 +14,13 @@ const UsageViewSchema = z.object({
     family: FamilySchema,
     label: z.string().nullable(),
     status: AccountStatusSchema,
+    limitedUntil: z.string().nullable().optional(),
+    modelLimits: z.partialRecord(z.enum(["fable", "opus", "sonnet", "haiku"]), z.object({ until: z.string() })).optional(),
+    liveAgentCount: z.number().int().nonnegative().optional(),
+    resetEligible: z.boolean().optional(),
+    resetExpiresAt: z.string().nullable().optional(),
     usage: z.object({
+      readAt: z.string().optional(),
       windows: z.array(z.object({
         id: z.string(),
         label: z.string().nullable(),
@@ -24,12 +30,18 @@ const UsageViewSchema = z.object({
     }).nullable(),
   })),
   currentAccountId: z.string().nullable().optional(),
+  bankedResets: z.array(z.object({
+    family: FamilySchema,
+    available: z.number().int().nonnegative(),
+    expiresAt: z.string().nullable(),
+  })).optional(),
 });
 export type UsageView = z.infer<typeof UsageViewSchema>;
 
 export const getUsage = defineRpc({
   name: "zerosub.usage",
-  input: z.object({ agentId: z.string().optional(), refreshUsage: z.boolean().optional() }),
+  // Existing native clients validate the exact response keys.
+  input: z.object({ agentId: z.string().optional(), refreshUsage: z.boolean().optional(), includeAdvice: z.boolean().optional() }),
   output: UsageViewSchema,
 });
 

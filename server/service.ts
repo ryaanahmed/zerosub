@@ -1,5 +1,5 @@
 import { applyUsageLimits } from "./quota-state";
-import { freshUsage, quotaModel, relevantWindows, windowModel } from "../shared/quota";
+import { freshUsage, modelLimitUntil, quotaModel, relevantWindows, windowModel } from "../shared/quota";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -1580,34 +1580,89 @@ export class Service {
     await Promise.allSettled(state.accounts.map((account) => this.refreshUsage(account.id, true, true)));
   }
 
-  async usageView(paseo: PaseoApi, agentId?: string, refreshUsage = false): Promise<UsageView> {
+  async usageView(paseo: PaseoApi, agentId?: string, refreshUsage = false, includeAdvice = false): Promise<UsageView> {
     if (refreshUsage) await this.refreshAccountUsage();
     const [agent] = agentId === undefined ? [] : await this.liveAgents(paseo, [agentId]);
     const family = agent ? (await this.families.resolve(paseo))[agent.provider] : undefined;
     const state = await this.store.read();
     const current = agent && family ? this.runningOn(state, agent.id, family) : undefined;
     const now = Date.now();
+    const counts = includeAdvice ? await this.usageLiveAgentCounts(paseo, state) : null;
+    const bankedResets = new Map<Family, NonNullable<UsageView["bankedResets"]>[number]>();
+
+    const accounts = state.accounts.map((account): UsageView["accounts"][number] => {
+      const reading = this.usage.get(account.id);
+      const limitedUntil = accountLimitUntil(account, now);
+      const status = accountStatus(account, limitedUntil);
+      const row: UsageView["accounts"][number] = {
+        id: account.id,
+        family: account.family,
+        label: usageLabel(account.label),
+        status,
+        usage: reading ? {
+          windows: reading.windows.map((window) => ({
+            id: window.id,
+            label: usageLabel(window.label),
+            usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
+            resetsAt: window.resetsAt,
+          })),
+        } : null,
+      };
+      if (!includeAdvice) return row;
+
+      row.limitedUntil = limitedUntil;
+      row.modelLimits = {};
+      for (const model of ["fable", "opus", "sonnet", "haiku"] as const) {
+        const until = modelLimitUntil(account.modelLimits, model, now);
+        if (until) row.modelLimits[model] = { until };
+      }
+      if (counts) row.liveAgentCount = counts.get(account.id) ?? 0;
+      if (row.usage && reading && !reading.cached && !reading.error) row.usage.readAt = reading.fetchedAt;
+
+      // The provider reports grants per account. Ignore stale or expired offers when advising a spend.
+      const age = now - Date.parse(reading?.fetchedAt ?? "");
+      if (account.signedIn && reading && !reading.cached && !reading.error && age >= -30_000 && age <= USAGE_IDLE_MS + USAGE_BUSY_MS) {
+        const offer = reading.resets;
+        const expiresAt = offer?.expiresAt ?? null;
+        const available = offer && (!expiresAt || Date.parse(expiresAt) > now) ? offer.available : 0;
+        const balance = bankedResets.get(account.family) ?? { family: account.family, available: 0, expiresAt: null };
+        balance.available += available;
+        if (available > 0 && expiresAt && (!balance.expiresAt || Date.parse(expiresAt) < Date.parse(balance.expiresAt))) {
+          balance.expiresAt = expiresAt;
+        }
+        bankedResets.set(account.family, balance);
+
+        // Codex's usage endpoint reports credits. The consume endpoint requires an exhausted limit.
+        row.resetEligible = status !== "disabled" && available > 0 && offer?.usableNow === true &&
+          (account.family === "claude" || status === "limited" || reading.windows.some(
+            (window) => window.usedPercent >= 100 && (!window.resetsAt || Date.parse(window.resetsAt) > now),
+          ));
+        row.resetExpiresAt = available > 0 ? expiresAt : null;
+      }
+      return row;
+    });
 
     return {
-      accounts: state.accounts.map((account) => {
-        const reading = this.usage.get(account.id);
-        return {
-          id: account.id,
-          family: account.family,
-          label: usageLabel(account.label),
-          status: accountStatus(account, accountLimitUntil(account, now)),
-          usage: reading ? {
-            windows: reading.windows.map((window) => ({
-              id: window.id,
-              label: usageLabel(window.label),
-              usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
-              resetsAt: window.resetsAt,
-            })),
-          } : null,
-        };
-      }),
+      accounts,
       currentAccountId: findAccount(state, current)?.id ?? null,
+      ...(includeAdvice ? { bankedResets: [...bankedResets.values()] } : {}),
     };
+  }
+
+  private async usageLiveAgentCounts(paseo: PaseoApi, state: StoredState): Promise<Map<string, number> | null> {
+    try {
+      const [agents, families] = await Promise.all([this.liveAgents(paseo), this.families.resolve(paseo)]);
+      const counts = new Map<string, number>();
+      for (const agent of agents) {
+        const family = families[agent.provider];
+        const accountId = family ? this.runningOn(state, agent.id, family) : undefined;
+        if (accountId) counts.set(accountId, (counts.get(accountId) ?? 0) + 1);
+      }
+      return counts;
+    } catch {
+      // Usage remains available if the daemon cannot list live sessions.
+      return null;
+    }
   }
 
   async view(paseo: PaseoApi, refreshUsage = false): Promise<StateView> {
