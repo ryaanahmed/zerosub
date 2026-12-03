@@ -10,6 +10,7 @@ import type {
 } from "@getpaseo/plugin/server";
 import {
   FAMILY_LABEL,
+  type AccountStatus,
   type AccountView,
   type AgentRoute,
   type Family,
@@ -19,7 +20,7 @@ import {
   type Usage,
 } from "../shared/model";
 import { DEFAULT_CONTINUE_PROMPT, type Preferences } from "../shared/preferences";
-import type { RedeemResult, ReopenSummary } from "../shared/rpc";
+import type { RedeemResult, ReopenSummary, UsageView } from "../shared/rpc";
 import { SWITCH_ROW_KIND, SWITCH_ROW_VERSION, type SwitchRow } from "../shared/timeline";
 import {
   applyEnv,
@@ -140,6 +141,22 @@ type ContinuationResult = { continuation: Continuation; reused: boolean };
 /** The agent has a running CLI session (idle between turns counts). */
 function isLive(status: string): boolean {
   return status === "idle" || status === "running" || status === "initializing";
+}
+
+function accountLimitUntil(account: StoredAccount, now: number): string | null {
+  return account.limitedUntil && Date.parse(account.limitedUntil) > now ? account.limitedUntil : null;
+}
+
+function accountStatus(account: StoredAccount, limitedUntil: string | null): AccountStatus {
+  if (!account.signedIn) return "signed_out";
+  if (account.disabled) return "disabled";
+  return limitedUntil ? "limited" : "ready";
+}
+
+function usageLabel(value: string): string | null {
+  const label = value.trim();
+  if (!label || [...label].length > 40 || /[@/\\\p{Cc}]/u.test(value)) return null;
+  return label;
 }
 
 function emptySummary(): ReopenSummary {
@@ -1558,12 +1575,44 @@ export class Service {
 
   // ------------------------------------------------------------------ RPC: state
 
+  private async refreshAccountUsage(): Promise<void> {
+    const state = await this.store.read();
+    await Promise.allSettled(state.accounts.map((account) => this.refreshUsage(account.id, true, true)));
+  }
+
+  async usageView(paseo: PaseoApi, agentId?: string, refreshUsage = false): Promise<UsageView> {
+    if (refreshUsage) await this.refreshAccountUsage();
+    const [agent] = agentId === undefined ? [] : await this.liveAgents(paseo, [agentId]);
+    const family = agent ? (await this.families.resolve(paseo))[agent.provider] : undefined;
+    const state = await this.store.read();
+    const current = agent && family ? this.runningOn(state, agent.id, family) : undefined;
+    const now = Date.now();
+
+    return {
+      accounts: state.accounts.map((account) => {
+        const reading = this.usage.get(account.id);
+        return {
+          id: account.id,
+          family: account.family,
+          label: usageLabel(account.label),
+          status: accountStatus(account, accountLimitUntil(account, now)),
+          usage: reading ? {
+            windows: reading.windows.map((window) => ({
+              id: window.id,
+              label: usageLabel(window.label),
+              usedPercent: Math.min(100, Math.max(0, window.usedPercent)),
+              resetsAt: window.resetsAt,
+            })),
+          } : null,
+        };
+      }),
+      currentAccountId: findAccount(state, current)?.id ?? null,
+    };
+  }
+
   async view(paseo: PaseoApi, refreshUsage = false): Promise<StateView> {
     this.attach(paseo);
-    if (refreshUsage) {
-      const state = await this.store.read();
-      await Promise.allSettled(state.accounts.map((account) => this.refreshUsage(account.id, true, true)));
-    }
+    if (refreshUsage) await this.refreshAccountUsage();
     void this.prune(paseo).catch(() => undefined);
     const state = await this.store.read();
     const families = await this.families.resolve(paseo);
@@ -1593,7 +1642,7 @@ export class Service {
 
     const accounts: AccountView[] = state.accounts.map((account) => {
       // Account management reports shared availability; agent pills add their selected model.
-      const limited = !!account.limitedUntil && Date.parse(account.limitedUntil) > now;
+      const limitedUntil = accountLimitUntil(account, now);
       return {
         id: account.id,
         family: account.family,
@@ -1602,9 +1651,9 @@ export class Service {
         email: account.email,
         plan: account.plan,
         organization: account.organization,
-        status: !account.signedIn ? "signed_out" : account.disabled ? "disabled" : limited ? "limited" : "ready",
+        status: accountStatus(account, limitedUntil),
         isDefault: defaultAccount(state, account.family)?.id === account.id,
-        limitedUntil: limited ? account.limitedUntil : null,
+        limitedUntil,
         modelLimits: account.modelLimits,
         usage: this.usage.get(account.id) ?? null,
         agentCount: counts.get(account.id) ?? 0,

@@ -1,11 +1,36 @@
 import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
-import { FamilySchema, LoginMethodSchema, LoginViewSchema, StateViewSchema } from "./model";
+import { AccountStatusSchema, FamilySchema, LoginMethodSchema, LoginViewSchema, StateViewSchema } from "./model";
 
 export const getState = defineRpc({
   name: "zerosub.state",
   input: z.object({ refreshUsage: z.boolean().optional() }),
   output: StateViewSchema,
+});
+
+const UsageViewSchema = z.object({
+  accounts: z.array(z.object({
+    id: z.string(),
+    family: FamilySchema,
+    label: z.string().nullable(),
+    status: AccountStatusSchema,
+    usage: z.object({
+      windows: z.array(z.object({
+        id: z.string(),
+        label: z.string().nullable(),
+        usedPercent: z.number().min(0).max(100),
+        resetsAt: z.string().nullable(),
+      })),
+    }).nullable(),
+  })),
+  currentAccountId: z.string().nullable().optional(),
+});
+export type UsageView = z.infer<typeof UsageViewSchema>;
+
+export const getUsage = defineRpc({
+  name: "zerosub.usage",
+  input: z.object({ agentId: z.string().optional(), refreshUsage: z.boolean().optional() }),
+  output: UsageViewSchema,
 });
 
 export const startLogin = defineRpc({

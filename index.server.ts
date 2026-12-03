@@ -7,6 +7,7 @@ import {
   cancelLogin,
   clearAccountLimit,
   getState,
+  getUsage,
   redeemReset,
   removeAccount,
   renameAccount,
@@ -73,6 +74,14 @@ export default function contribute(server: ServerContext) {
   });
 
   server.handle(getState, ({ refreshUsage }, { paseo }) => service.view(paseo, refreshUsage));
+  server.handle(getUsage, async ({ agentId, refreshUsage }, { paseo }) => {
+    try {
+      return await service.usageView(paseo, agentId, refreshUsage);
+    } catch {
+      // File and provider errors can contain private account details.
+      throw new Error("Could not read ZeroSub usage.");
+    }
+  });
   server.handle(startLogin, ({ family, method, accountId }) => service.startLogin(family, method, accountId));
   server.handle(submitLoginCode, ({ loginId, code }) => service.submitCode(loginId, code));
   server.handle(cancelLogin, ({ loginId }) => service.cancelLogin(loginId));

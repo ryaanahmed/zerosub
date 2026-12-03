@@ -10,6 +10,7 @@ import type { Reopener } from "./reopen";
 import { Service } from "./service";
 import { MAIN_ACCOUNT_ID, StateStore, StoredAccountSchema, type StoredState } from "./state";
 import { preferences } from "../shared/preferences";
+import { getUsage } from "../shared/rpc";
 
 const MAIN = MAIN_ACCOUNT_ID.claude;
 const HELLO = "claude-hello";
@@ -97,6 +98,7 @@ function fakePaseo(family: Family = "claude") {
 
 interface SetUpOptions {
   usage?: FamilyAdapter["usage"];
+  login?: FamilyAdapter["login"];
   family?: Family;
   detectSignOut?: FamilyAdapter["detectSignOut"];
   identity?: FamilyAdapter["identity"];
@@ -143,6 +145,7 @@ async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: 
     ...(options.detectSignOut ? { detectSignOut: options.detectSignOut } : {}),
     ...(options.identity ? { identity: options.identity } : {}),
     ...(options.usage ? { usage: options.usage } : {}),
+    ...(options.login ? { login: options.login } : {}),
   };
   const service = new Service(
     adapters,
@@ -161,6 +164,109 @@ async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: 
 
 const inFuture = () => new Date(Date.now() + 30 * 60_000).toISOString();
 const inPast = () => new Date(Date.now() - 60_000).toISOString();
+
+describe("zerosub.usage", () => {
+  it("projects display fields from cached usage and marks the account still running the session", async () => {
+    const at = "2026-09-23T00:00:00.000Z";
+    const resetsAt = inFuture();
+    const reading: UsageRead = {
+      fetchedAt: at,
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: 37.5, resetsAt },
+        { id: "seven_day", label: "C:\\private\\weekly", usedPercent: 105, resetsAt: null },
+      ],
+      error: "Private provider error",
+      cached: true,
+      resets: null,
+    };
+    const usage = vi.fn<FamilyAdapter["usage"]>().mockResolvedValue(reading);
+    const { service, store, paseo, agent, missing } = await setUp(
+      {
+        accounts: [
+          StoredAccountSchema.parse(account(MAIN, " Work ", "main")),
+          StoredAccountSchema.parse({
+            ...account(HELLO, "fixture@example.test", "managed"),
+            email: "fixture@example.test",
+            organization: "Private organization",
+            home: join(root, "private-home"),
+            limitedUntil: resetsAt,
+          }),
+        ],
+        bindings: { [AGENT]: { accountId: MAIN, source: "user", at } },
+        sessions: {
+          [AGENT]: { accountId: HELLO, family: "claude", openedAt: at },
+          stale: { accountId: HELLO, family: "claude", openedAt: at },
+        },
+      },
+      () => ({ kind: "window", resetsAt, message: "limit" }),
+      {
+        usage,
+        login: async () => ({
+          progress: {
+            step: "waiting",
+            url: "https://login.example.test/fixture",
+            codeUrl: "https://login.example.test/code",
+            userCode: "FIXTURE-CODE",
+            message: null,
+          },
+          onProgress: () => undefined,
+          submitCode: async () => undefined,
+          cancel: () => undefined,
+          finished: new Promise(() => undefined),
+        }),
+      },
+    );
+    try {
+      expect(await service.startLogin("claude", "code", HELLO)).toMatchObject({
+        step: "waiting",
+        userCode: "FIXTURE-CODE",
+      });
+      await service.refreshUsage(HELLO, true);
+
+      // A cached read looks up only the selected agent and leaves stale records alone.
+      const update = vi.spyOn(store, "update");
+      const list = vi.spyOn(paseo.agents, "list");
+      const input = getUsage.input.parse({ agentId: AGENT });
+      const result = await service.usageView(paseo as never, input.agentId, input.refreshUsage);
+      expect(result).toStrictEqual({
+        accounts: [
+          { id: MAIN, family: "claude", label: "Work", status: "ready", usage: null },
+          {
+            id: HELLO,
+            family: "claude",
+            label: null,
+            status: "limited",
+            usage: {
+              windows: [
+                { id: "five_hour", label: "5-hour", usedPercent: 37.5, resetsAt },
+                { id: "seven_day", label: null, usedPercent: 100, resetsAt: null },
+              ],
+            },
+          },
+        ],
+        currentAccountId: HELLO,
+      });
+      expect(getUsage.output.parse(result)).toStrictEqual(result);
+      expect(update).not.toHaveBeenCalled();
+      expect(list).not.toHaveBeenCalled();
+      expect(usage).toHaveBeenCalledTimes(1);
+
+      missing.reads = 1;
+      expect((await service.usageView(paseo as never, AGENT)).currentAccountId).toBeNull();
+      agent.status = "closed";
+      expect((await service.usageView(paseo as never, AGENT)).currentAccountId).toBeNull();
+      expect((await service.usageView(paseo as never)).currentAccountId).toBeNull();
+
+      const refreshed = await service.usageView(paseo as never, AGENT, true);
+      expect(refreshed.accounts[0]?.usage?.windows[0]?.usedPercent).toBe(37.5);
+      expect(usage).toHaveBeenCalledTimes(3);
+      expect(usage).toHaveBeenCalledWith(null, { renewLogin: true });
+      expect(usage).toHaveBeenCalledWith(join(root, "private-home"), { renewLogin: true });
+    } finally {
+      await service.stop();
+    }
+  });
+});
 
 describe("failover", () => {
   it("blames the CLI login for a session ZeroSub never routed, even when the agent is bound elsewhere", async () => {
