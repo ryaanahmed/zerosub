@@ -510,26 +510,31 @@ describe("lapsingResets", () => {
 
   it("lists only enabled, signed-in accounts at a window limit that should redeem now", () => {
     const state = stateWith([
-      account({ id: "claude-lapsing", ...limit }),
-      account({ id: "claude-roomy" }),
-      account({ id: "claude-holding", ...limit }),
-      account({ id: "claude-capped", limitedUntil: at(3 * HOUR), limitKind: "budget" }),
-      account({ id: "claude-off", ...limit, disabled: true }),
-      account({ id: "claude-out", ...limit, signedIn: false }),
+      account({ id: "codex-lapsing", family: "codex", ...limit }),
+      account({ id: "codex-roomy", family: "codex" }),
+      account({ id: "codex-holding", family: "codex", ...limit }),
+      account({ id: "codex-capped", family: "codex", limitedUntil: at(3 * HOUR), limitKind: "budget" }),
+      account({ id: "codex-off", family: "codex", ...limit, disabled: true }),
+      account({ id: "codex-out", family: "codex", ...limit, signedIn: false }),
     ]);
     const lapsing = offer(at(2 * 24 * HOUR), at(5 * 24 * HOUR));
-    const usageOf = (id: string) => (id === "claude-holding" ? offer(at(60 * 24 * HOUR), at(3 * 24 * HOUR)) : lapsing);
-    expect(lapsingResets(state, usageOf, NOW).map((a) => a.id)).toEqual(["claude-lapsing"]);
+    const usageOf = (id: string) => (id === "codex-holding" ? offer(at(60 * 24 * HOUR), at(3 * 24 * HOUR)) : lapsing);
+    expect(lapsingResets(state, usageOf, NOW).map((a) => a.id)).toEqual(["codex-lapsing"]);
+  });
+
+  it("leaves a Claude account to the failover path, where the agent's model is known", () => {
+    const state = stateWith([account({ id: "claude-lapsing", ...limit })]);
+    expect(lapsingResets(state, () => offer(at(2 * 24 * HOUR), at(5 * 24 * HOUR)), NOW)).toEqual([]);
   });
 
   it("counts a full window on a fresh reading as a limit", () => {
-    const state = stateWith([account({ id: "claude-full" })]);
+    const state = stateWith([account({ id: "codex-full", family: "codex" })]);
     const lapsing = offer(at(20 * HOUR), at(5 * 24 * HOUR));
     const full: Usage = {
       ...lapsing,
       fetchedAt: at(-60_000),
       windows: [...lapsing.windows, { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: at(HOUR) }],
     };
-    expect(lapsingResets(state, () => full, NOW).map((a) => a.id)).toEqual(["claude-full"]);
+    expect(lapsingResets(state, () => full, NOW).map((a) => a.id)).toEqual(["codex-full"]);
   });
 });

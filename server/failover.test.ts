@@ -1489,9 +1489,9 @@ describe("spending banked resets", () => {
     // at its 5-hour limit, so no later limit could use it.
     const usage: FamilyAdapter["usage"] = async () => atLimit(later(5 * 24 * HOUR), later(12 * HOUR));
     const { service, reopened, sent } = await setUp(
-      { accounts: [account(MAIN, "marketing", "main")] as never, sessions: {} },
+      { accounts: [account(MAIN, "marketing", "main", "codex")] as never, sessions: {} },
       () => ({ kind: "window", resetsAt: later(2 * HOUR), message: "limit" }),
-      { usage, redeemReset },
+      { usage, redeemReset, family: "codex" },
     );
     const tick = () => (service as unknown as { tick(): Promise<void> }).tick();
     try {

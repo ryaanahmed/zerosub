@@ -242,7 +242,7 @@ export function redeemTarget(
 }
 
 /**
- * Accounts at a window limit now that hold more banked resets than they could spend at later limits
+ * Codex accounts at a window limit now that hold more banked resets than they could spend at later limits
  * before the resets expire (`redeemBeforeLapse`), so one is best spent at once.
  */
 export function lapsingResets(
@@ -251,6 +251,9 @@ export function lapsingResets(
   now: number,
 ): StoredAccount[] {
   return state.accounts.filter((account) => {
+    // Codex accounts only. A Claude account can be at one model's limit and have room for the others,
+    // and with no agent to name a model here "at its limit" would count that as a limit.
+    if (account.family !== "codex") return false;
     if (!account.signedIn || account.disabled) return false;
     const usage = usageOf(account.id);
     return redeemBeforeLapse(usage, now) && windowLimited(account, usage, now);
