@@ -15,9 +15,17 @@ export const preferences = defineSettings({
     /** After an automatic switch, send a follow-up so the interrupted turn keeps going. */
     autoContinue: z.boolean().default(true),
     continuePrompt: z.string().trim().min(1).max(500).default(DEFAULT_CONTINUE_PROMPT),
-    /** New agents start on the account with the most headroom instead of the default. */
+    /**
+     * New agents start on the account to spend next instead of the default: away from one close to its
+     * 5-hour limit, then the one whose quota would be lost soonest (its weekly rollover or the expiry
+     * of a banked reset), then the one with the most headroom.
+     */
     balanceNewAgents: z.boolean().default(false),
-    /** When every account of a provider is at its limit, spend a banked reset instead of stopping. */
+    /**
+     * When every account of a provider is at its limit, spend a banked reset instead of stopping, on the
+     * account where it buys the most time (the farthest weekly rollover), and move the agent there. Also
+     * spends a reset that would expire within a day on an account already at its limit.
+     */
     autoRedeem: z.boolean().default(false),
     /**
      * When every account of a provider is at its limit, carry the chat on in a new agent on the

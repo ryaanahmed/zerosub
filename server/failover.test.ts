@@ -110,6 +110,7 @@ interface SetUpOptions {
   missingAfterReload?: number;
   /** The reload command returns only once this settles. */
   reloadGate?: Promise<void>;
+  redeemReset?: FamilyAdapter["redeemReset"];
 }
 
 async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: SetUpOptions = {}) {
@@ -146,6 +147,7 @@ async function setUp(state: Partial<StoredState>, hit: () => LimitHit, options: 
     ...(options.identity ? { identity: options.identity } : {}),
     ...(options.usage ? { usage: options.usage } : {}),
     ...(options.login ? { login: options.login } : {}),
+    ...(options.redeemReset ? { redeemReset: options.redeemReset } : {}),
   };
   const service = new Service(
     adapters,
@@ -1375,5 +1377,145 @@ describe("model reset inference", () => {
     await scenario.limitTurn();
     expect((await scenario.store.read()).accounts[0]?.limitedUntil).toBe(budgetUntil);
     expect((await scenario.store.read()).accounts[0]?.limitKind).toBe("budget");
+  });
+});
+
+
+describe("spending banked resets", () => {
+  const HOUR = 60 * 60_000;
+  const helloHome = join(tmpdir(), HELLO);
+  const later = (offset: number) => new Date(Date.now() + offset).toISOString();
+
+  /** Both accounts at their 5-hour limit, each with one banked reset. */
+  function atLimit(weekly: string, expires: string | null): UsageRead {
+    return {
+      fetchedAt: new Date().toISOString(),
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: later(2 * HOUR) },
+        { id: "seven_day", label: "Weekly", usedPercent: 60, resetsAt: weekly },
+      ],
+      error: null,
+      cached: false,
+      resets: { available: 1, usableNow: true, blockedReason: null, expiresAt: expires, refills: ["weekly"], label: null },
+    };
+  }
+
+  async function outOfRoom(redeemReset: FamilyAdapter["redeemReset"], autoRedeem = true) {
+    // The agent's own account rolls over tomorrow; hello's rollover is six days away.
+    const usage: FamilyAdapter["usage"] = async (home) =>
+      home === helloHome ? atLimit(later(6 * 24 * HOUR), null) : atLimit(later(24 * HOUR), later(3 * 24 * HOUR));
+    const scenario = await setUp(
+      {
+        accounts: [account(MAIN, "marketing", "main"), account(HELLO, "hello", "managed")] as never,
+        defaults: { claude: MAIN, codex: null },
+        sessions: {},
+      },
+      () => ({ kind: "window", resetsAt: later(2 * HOUR), message: "You've hit your session limit" }),
+      { usage, redeemReset },
+    );
+    scenario.service.setPreferences(preferences.schema.parse({ autoRedeem }));
+    await scenario.service.usageView(scenario.paseo as never, undefined, true);
+    return scenario;
+  }
+
+  it("spends the reset on the account it buys most time on and moves the agent there", async () => {
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async (home) =>
+      home === helloHome ? { outcome: "reset", message: "Limit reset", left: 0 } : { outcome: "none", message: "none", left: 0 },
+    );
+    const { service, store, reopened, notes, sent, limitTurn } = await outOfRoom(redeemReset);
+    try {
+      await limitTurn();
+      expect(redeemReset.mock.calls).toEqual([[helloHome, { onlyAtLimit: true }]]);
+      const state = await store.read();
+      expect(state.sessions[AGENT]?.accountId).toBe(HELLO);
+      expect(state.bindings[AGENT]).toMatchObject({ accountId: HELLO, source: "auto" });
+      expect(state.accounts.find((a) => a.id === HELLO)?.limitedUntil).toBeNull();
+      expect(reopened).toEqual([AGENT]);
+      expect(notes.at(-1)).toMatchObject({ from: "marketing", to: "hello", outcome: "switched" });
+      expect(sent).toHaveLength(1);
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("moves the agent without spending a reset when that account already has room again", async () => {
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "not_limited", message: "Not at a limit", left: 1 }));
+    const { service, store, notes, limitTurn } = await outOfRoom(redeemReset);
+    try {
+      await limitTurn();
+      expect(redeemReset.mock.calls.map(([home]) => home)).toEqual([helloHome]);
+      expect((await store.read()).sessions[AGENT]?.accountId).toBe(HELLO);
+      expect(notes.at(-1)).toMatchObject({ to: "hello", outcome: "switched" });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("falls back to the agent's own account when the other redeem does not work", async () => {
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async (home) =>
+      home === helloHome ? { outcome: "error", message: "Request failed", left: null } : { outcome: "reset", message: "Limit reset", left: 0 },
+    );
+    const { service, store, reopened, notes, limitTurn } = await outOfRoom(redeemReset);
+    try {
+      await limitTurn();
+      expect(redeemReset.mock.calls.map(([home]) => home)).toEqual([helloHome, null]);
+      expect((await store.read()).sessions[AGENT]?.accountId ?? MAIN).toBe(MAIN);
+      expect(reopened).toEqual([]);
+      expect(notes.at(-1)).toMatchObject({ from: "marketing", to: "marketing", outcome: "reset" });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("changes nothing when automatic resets are off", async () => {
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "reset", message: "Limit reset", left: 0 }));
+    const { service, store, reopened, notes, limitTurn } = await outOfRoom(redeemReset, false);
+    try {
+      await limitTurn();
+      expect(redeemReset).not.toHaveBeenCalled();
+      expect((await store.read()).sessions[AGENT]?.accountId ?? MAIN).toBe(MAIN);
+      expect(reopened).toEqual([]);
+      expect(notes.at(-1)).toMatchObject({ to: "marketing", outcome: "stayed" });
+    } finally {
+      await service.stop();
+    }
+  });
+
+  it("spends a reset about to lapse on a limited account at most once per 30 minutes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-09-23T12:00:00Z"));
+    const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "error", message: "Request failed", left: null }));
+    // The reset expires in 12 hours, while the account sits at its 5-hour limit.
+    const usage: FamilyAdapter["usage"] = async () => atLimit(later(5 * 24 * HOUR), later(12 * HOUR));
+    const { service, reopened, sent } = await setUp(
+      { accounts: [account(MAIN, "marketing", "main")] as never, sessions: {} },
+      () => ({ kind: "window", resetsAt: later(2 * HOUR), message: "limit" }),
+      { usage, redeemReset },
+    );
+    const tick = () => (service as unknown as { tick(): Promise<void> }).tick();
+    try {
+      await tick();
+      await service.usageView(fakePaseo().paseo as never, undefined, true);
+      await tick();
+      expect(redeemReset).not.toHaveBeenCalled(); // automatic resets are off
+
+      service.setPreferences(preferences.schema.parse({ autoRedeem: true }));
+      await tick();
+      await vi.waitFor(() => expect(redeemReset).toHaveBeenCalledTimes(1));
+      expect(redeemReset.mock.calls[0]).toEqual([null, { onlyAtLimit: true }]);
+
+      vi.setSystemTime(Date.now() + 29 * 60_000);
+      await tick();
+      expect(redeemReset).toHaveBeenCalledTimes(1);
+
+      vi.setSystemTime(Date.now() + 2 * 60_000);
+      await tick();
+      await vi.waitFor(() => expect(redeemReset).toHaveBeenCalledTimes(2));
+      expect(reopened).toEqual([]);
+      expect(sent).toEqual([]);
+    } finally {
+      await service.stop();
+      vi.useRealTimers();
+    }
   });
 });

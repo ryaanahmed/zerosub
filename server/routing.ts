@@ -1,6 +1,6 @@
 import { freshUsage, modelLimitUntil, quotaModel, relevantWindows, windowModel } from "../shared/quota";
 import { peakUsage } from "../shared/format";
-import type { Family, Usage } from "../shared/model";
+import type { Family, Usage, UsageWindow } from "../shared/model";
 import {
   accountsOf,
   defaultAccount,
@@ -52,6 +52,74 @@ export function fableExhausted(account: StoredAccount, usage: Usage | null | und
   });
 }
 
+/**
+ * Whether a usage window is a weekly one. Claude names them `seven_day`, `seven_day_<model>` and
+ * `weekly_<model>`; Codex labels a window from its length, and a 7-day window reads "Weekly".
+ */
+export function isWeeklyWindow(window: UsageWindow): boolean {
+  return /^(?:seven_day|weekly)(?:_|$)/.test(window.id) || /^weekly\b/i.test(window.label);
+}
+
+function futureTime(at: string | null | undefined, now: number): number | null {
+  const time = Date.parse(at ?? "");
+  return Number.isFinite(time) && time > now ? time : null;
+}
+
+/**
+ * When the account's quota for this model next renews for free: the soonest future reset of a
+ * relevant weekly window (for a named model, the shared weekly window and that model's own).
+ * A reset time stays true while it is in the future, however old the reading.
+ */
+export function weeklyRollover(usage: Usage | null | undefined, now: number, model?: string | null): number | null {
+  if (!usage) return null;
+  const times = relevantWindows(usage.windows, model)
+    .filter(isWeeklyWindow)
+    .map((window) => futureTime(window.resetsAt, now))
+    .filter((time): time is number => time !== null);
+  return times.length > 0 ? Math.min(...times) : null;
+}
+
+/** When the account's next banked reset can no longer be used, if it has one and it expires. */
+export function resetExpiry(usage: Usage | null | undefined, now: number): number | null {
+  if (!usage?.resets || usage.resets.available <= 0) return null;
+  return futureTime(usage.resets.expiresAt, now);
+}
+
+/**
+ * The time by which this account's quota should be spent or be lost: the earlier of its next weekly
+ * rollover and the expiry of a banked reset. The reading need not be fresh, since these times hold
+ * while they are in the future. When a refresh fails the stored reading keeps the windows and resets
+ * of the last reading that succeeded, so they are still used. Null when neither time is known.
+ */
+export function spendDeadline(usage: Usage | null | undefined, now: number, model?: string | null): number | null {
+  const times = [weeklyRollover(usage, now, model), resetExpiry(usage, now)].filter((time): time is number => time !== null);
+  return times.length > 0 ? Math.min(...times) : null;
+}
+
+/**
+ * A fresh reading shows a relevant window shorter than a week at 90% or more that has not reset yet,
+ * so new work would soon hit that limit.
+ */
+export function shortWindowPressure(usage: Usage | null | undefined, now: number, model?: string | null): boolean {
+  if (!freshUsage(usage, now)) return false;
+  return relevantWindows(usage.windows, model).some((window) => {
+    if (isWeeklyWindow(window) || window.usedPercent < 90) return false;
+    const reset = Date.parse(window.resetsAt ?? "");
+    return !Number.isFinite(reset) || reset > now;
+  });
+}
+
+/** Ascending order of rank tuples; `Infinity` is allowed, so compare rather than subtract. */
+function compareRanks(left: readonly number[], right: readonly number[]): number {
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index] ?? 0;
+    const b = right[index] ?? 0;
+    if (a < b) return -1;
+    if (a > b) return 1;
+  }
+  return 0;
+}
+
 /** An agent on a named model other than Fable should spend Fable-exhausted accounts first. */
 function prefersFableExhausted(model: string | null | undefined): boolean {
   const selected = quotaModel(model);
@@ -59,9 +127,12 @@ function prefersFableExhausted(model: string | null | undefined): boolean {
 }
 
 /**
- * The usable account with the most room, preferring the default, then the CLI login, on ties.
- * For Opus, Sonnet and Haiku agents, accounts whose Fable quota is spent rank ahead of every
- * other account, so their remaining shared quota is used before a Fable-capable account's.
+ * The usable account to spend next. For Opus, Sonnet and Haiku agents, accounts whose Fable quota is
+ * spent rank ahead of every other account, so their remaining shared quota is used before a
+ * Fable-capable account's. Then an account close to a limit shorter than a week ranks behind one that
+ * is not. Then the account whose quota would be lost soonest goes first: the earlier of its weekly
+ * rollover and its banked reset's expiry, with accounts of no known deadline last. Remaining ties go
+ * to the most headroom, then the default, then the CLI login, then the oldest account.
  */
 export function mostAvailable(
   state: StoredState,
@@ -77,23 +148,95 @@ export function mostAvailable(
       !usageLimited(usageOf(account.id), now, model),
   );
   const spendExhaustedFirst = prefersFableExhausted(model);
-  const rank = (account: StoredAccount) => [
-    spendExhaustedFirst && !fableExhausted(account, usageOf(account.id), now) ? 1 : 0,
-    headroomScore(freshUsage(usageOf(account.id), now) ? usageOf(account.id) : null, model),
-    account.id === preferred ? 0 : 1,
-    account.kind === "main" ? 0 : 1,
-    Date.parse(account.createdAt) || 0,
-  ];
-  candidates.sort((a, b) => {
-    const left = rank(a);
-    const right = rank(b);
-    for (let index = 0; index < left.length; index += 1) {
-      const delta = (left[index] ?? 0) - (right[index] ?? 0);
-      if (delta !== 0) return delta;
-    }
-    return 0;
-  });
+  const rank = (account: StoredAccount) => {
+    const usage = usageOf(account.id);
+    return [
+      spendExhaustedFirst && !fableExhausted(account, usage, now) ? 1 : 0,
+      shortWindowPressure(usage, now, model) ? 1 : 0,
+      spendDeadline(usage, now, model) ?? Number.POSITIVE_INFINITY,
+      headroomScore(freshUsage(usage, now) ? usage : null, model),
+      account.id === preferred ? 0 : 1,
+      account.kind === "main" ? 0 : 1,
+      Date.parse(account.createdAt) || 0,
+    ];
+  };
+  candidates.sort((a, b) => compareRanks(rank(a), rank(b)));
   return candidates[0];
+}
+
+/** At a rolling-window limit now, by a persisted mark or a fresh reading. A spend cap does not count. */
+export function windowLimited(account: StoredAccount, usage: Usage | null | undefined, now: number, model?: string | null): boolean {
+  if (modelLimitUntil(account.modelLimits, model, now)) return true;
+  if (account.limitKind !== "budget" && isLimited(account, now, model)) return true;
+  return usageLimited(usage, now, model);
+}
+
+/** How far apart two weekly rollovers may be and still count as equally far away. */
+const ROLLOVER_TOLERANCE_MS = 24 * 60 * 60_000;
+const WEEK_MS = 7 * 24 * 60 * 60_000;
+
+/**
+ * Which account to spend a banked reset on when no account has room. A reset refills an account and
+ * restarts its weekly window, so it buys the time until that account's own next weekly rollover: the
+ * account whose rollover is farthest away gains the most (a missing or past rollover counts as a week
+ * away). Between accounts whose rollovers are within a day of each other, the reset that expires sooner
+ * is spent first, then the agent's own account. Only signed-in, enabled accounts at a window limit with
+ * a banked reset count.
+ */
+export function redeemTarget(
+  state: StoredState,
+  family: Family,
+  usageOf: (accountId: string) => Usage | null | undefined,
+  now: number,
+  model?: string | null,
+  own?: string,
+): StoredAccount | undefined {
+  const candidates = accountsOf(state, family)
+    .filter((account) => account.signedIn && !account.disabled)
+    .map((account) => {
+      const usage = usageOf(account.id);
+      const offer = usage?.resets;
+      const banked = !!offer && offer.available > 0 && (!offer.expiresAt || Date.parse(offer.expiresAt) > now);
+      return {
+        account,
+        banked,
+        limited: windowLimited(account, usage, now, model),
+        rollover: weeklyRollover(usage, now, model) ?? now + WEEK_MS,
+        expiry: resetExpiry(usage, now) ?? Number.POSITIVE_INFINITY,
+      };
+    })
+    .filter((candidate) => candidate.banked && candidate.limited);
+  if (candidates.length === 0) return undefined;
+
+  const farthest = Math.max(...candidates.map((candidate) => candidate.rollover));
+  const near = candidates.filter((candidate) => candidate.rollover >= farthest - ROLLOVER_TOLERANCE_MS);
+  near.sort((a, b) =>
+    compareRanks(
+      [a.expiry, -a.rollover, a.account.id === own ? 0 : 1],
+      [b.expiry, -b.rollover, b.account.id === own ? 0 : 1],
+    ),
+  );
+  return near[0]?.account;
+}
+
+/** How soon before a banked reset expires it is spent on an account already at its limit. */
+export const LAPSE_WINDOW_MS = 24 * 60 * 60_000;
+
+/**
+ * Accounts holding a banked reset that expires within a day and that are at a window limit now, so
+ * spending the reset costs nothing that waiting would keep.
+ */
+export function lapsingResets(
+  state: StoredState,
+  usageOf: (accountId: string) => Usage | null | undefined,
+  now: number,
+): StoredAccount[] {
+  return state.accounts.filter((account) => {
+    if (!account.signedIn || account.disabled) return false;
+    const usage = usageOf(account.id);
+    const expiry = resetExpiry(usage, now);
+    return expiry !== null && expiry - now < LAPSE_WINDOW_MS && windowLimited(account, usage, now);
+  });
 }
 
 export interface RouteInput {
@@ -122,8 +265,8 @@ export interface RouteDecision {
 
 /**
  * Which account a session opens on: the agent's own binding, else (for balanced new agents) the
- * roomiest account, else the default. An exhausted or signed-out choice is swapped for the roomiest
- * usable account when automatic switching is on — for new agents always, and for existing ones
+ * account to spend next by `mostAvailable`, else the default. An exhausted or signed-out choice is
+ * swapped for the next usable account to spend when automatic switching is on — for new agents always, and for existing ones
  * only when their conversation can move between accounts. A disabled choice is always swapped,
  * and the agent keeps its own binding so it returns once the account is enabled again.
  */
@@ -144,10 +287,10 @@ export function chooseAccount(state: StoredState, input: RouteInput): RouteDecis
   }
   if (!account && fresh && prefersFableExhausted(input.model)) {
     // A new Opus, Sonnet or Haiku agent opens on a Fable-exhausted account when one has room.
-    const roomiest = mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.model);
-    if (roomiest && fableExhausted(roomiest, input.usageOf(roomiest.id), input.now)) {
-      account = roomiest;
-      bind = { accountId: roomiest.id, source: "balance", at };
+    const first = mostAvailable(state, input.family, input.usageOf, input.now, new Set(), input.model);
+    if (first && fableExhausted(first, input.usageOf(first.id), input.now)) {
+      account = first;
+      bind = { accountId: first.id, source: "balance", at };
     }
   }
   if (!account) {

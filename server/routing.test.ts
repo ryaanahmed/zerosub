@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
-import { chooseAccount, mostAvailable } from "./routing";
+import { chooseAccount, isWeeklyWindow, lapsingResets, mostAvailable, redeemTarget, spendDeadline } from "./routing";
 import { emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -283,5 +283,234 @@ describe("Fable-exhausted accounts", () => {
   it("ranks Fable-exhausted accounts first when an Opus agent fails over", () => {
     expect(mostAvailable(state, "claude", usageOf, NOW, new Set(), "claude-opus-5-5")?.id).toBe("claude-spent");
     expect(mostAvailable(state, "claude", usageOf, NOW, new Set(), "claude-fable-5-2")?.id).toBe("claude-fresh");
+  });
+});
+
+describe("spending order", () => {
+  const HOUR = 60 * 60_000;
+  const at = (offset: number) => new Date(NOW + offset).toISOString();
+  const early = account({ id: "claude-early" });
+  const late = account({ id: "claude-late" });
+  // The default would win every tie, so each test shows the deadline beating it.
+  const state = stateWith([late, early], { defaults: { claude: "claude-late", codex: null } });
+
+  function reading(options: {
+    used?: number;
+    shortUsed?: number;
+    weekly?: string | null;
+    expires?: string | null;
+    banked?: number;
+    fetchedAt?: string;
+    error?: string | null;
+  }): Usage {
+    return {
+      fetchedAt: options.fetchedAt ?? "2026-09-23T11:59:00Z",
+      windows: [
+        { id: "five_hour", label: "5-hour", usedPercent: options.shortUsed ?? 10, resetsAt: at(2 * HOUR) },
+        { id: "seven_day", label: "Weekly", usedPercent: options.used ?? 10, resetsAt: options.weekly ?? null },
+      ],
+      error: options.error ?? null,
+      cached: false,
+      resets: options.banked
+        ? { available: options.banked, usableNow: false, blockedReason: null, expiresAt: options.expires ?? null, refills: [], label: null }
+        : null,
+    };
+  }
+
+  it("spends an account whose reset lapses before another's weekly rollover", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early" ? reading({ weekly: at(5 * 24 * HOUR), banked: 1, expires: at(10 * HOUR) }) : reading({ weekly: at(24 * HOUR) });
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("spends an account whose weekly rollover comes before another's reset lapses", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early" ? reading({ weekly: at(20 * HOUR) }) : reading({ weekly: at(5 * 24 * HOUR), banked: 1, expires: at(30 * HOUR) });
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("ranks by deadline before headroom", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early" ? reading({ used: 80, weekly: at(24 * HOUR) }) : reading({ used: 5, weekly: at(3 * 24 * HOUR) });
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("still counts the times of a stale reading, or of one kept after a failed refresh", () => {
+    const stale = reading({ weekly: at(24 * HOUR), fetchedAt: at(-6 * HOUR) });
+    const kept = { ...stale, error: "Usage request failed (HTTP 429)" };
+    for (const old of [stale, kept]) {
+      const usageOf = (id: string) => (id === "claude-early" ? old : reading({ weekly: at(3 * 24 * HOUR) }));
+      expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+    }
+  });
+
+  it("ignores a time that has already passed", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early"
+        ? reading({ weekly: at(-HOUR), banked: 1, expires: at(-HOUR) })
+        : reading({ weekly: at(3 * 24 * HOUR) });
+    expect(spendDeadline(usageOf("claude-early"), NOW)).toBeNull();
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-late");
+  });
+
+  it("ignores the expiry of an offer with no resets left", () => {
+    expect(spendDeadline(reading({ banked: 0, expires: at(HOUR) }), NOW)).toBeNull();
+  });
+
+  it("keeps new work off an account close to its 5-hour limit", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early" ? reading({ shortUsed: 92, weekly: at(24 * HOUR) }) : reading({ weekly: at(3 * 24 * HOUR) });
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-late");
+  });
+
+  it("ignores short-window pressure from a stale reading", () => {
+    const usageOf = (id: string) =>
+      id === "claude-early"
+        ? reading({ shortUsed: 92, weekly: at(24 * HOUR), fetchedAt: at(-HOUR) })
+        : reading({ weekly: at(3 * 24 * HOUR) });
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("ranks an account with no known deadline after every account with one", () => {
+    const usageOf = (id: string) => (id === "claude-early" ? reading({ used: 70, weekly: at(6 * 24 * HOUR) }) : reading({ used: 0 }));
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("uses the agent's model's weekly window and the shared one", () => {
+    const usageOf = (id: string): Usage => {
+      const shared = reading({ weekly: at(5 * 24 * HOUR) });
+      if (id !== "claude-early") return { ...shared, windows: [...shared.windows] };
+      return {
+        ...shared,
+        windows: [...shared.windows, { id: "seven_day_opus", label: "Weekly · Opus", usedPercent: 10, resetsAt: at(24 * HOUR) }],
+      };
+    };
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(), "claude-opus-5-5")?.id).toBe("claude-early");
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(), "claude-sonnet-5-5")?.id).toBe("claude-late");
+  });
+
+  it("still ranks Fable-exhausted accounts first for an Opus agent", () => {
+    const usageOf = (id: string): Usage => {
+      if (id === "claude-early") return reading({ weekly: at(HOUR), banked: 1, expires: at(HOUR) });
+      const spent = reading({ weekly: at(6 * 24 * HOUR) });
+      return { ...spent, windows: [...spent.windows, { id: "weekly_fable", label: "Weekly · Fable", usedPercent: 100, resetsAt: at(6 * 24 * HOUR) }] };
+    };
+    expect(mostAvailable(state, "claude", usageOf, NOW, new Set(), "claude-opus-5-5")?.id).toBe("claude-late");
+    expect(mostAvailable(state, "claude", usageOf, NOW)?.id).toBe("claude-early");
+  });
+
+  it("tells weekly windows from shorter ones for both providers", () => {
+    const window = (id: string, label: string) => ({ id, label, usedPercent: 0, resetsAt: null });
+    expect(isWeeklyWindow(window("seven_day", "Weekly"))).toBe(true);
+    expect(isWeeklyWindow(window("seven_day_opus", "Weekly · Opus"))).toBe(true);
+    expect(isWeeklyWindow(window("weekly_fable", "Weekly · Fable"))).toBe(true);
+    expect(isWeeklyWindow(window("five_hour", "5-hour"))).toBe(false);
+    expect(isWeeklyWindow(window("secondary", "Weekly"))).toBe(true);
+    expect(isWeeklyWindow(window("primary", "5-hour"))).toBe(false);
+  });
+});
+
+describe("redeemTarget", () => {
+  const HOUR = 60 * 60_000;
+  const at = (offset: number) => new Date(NOW + offset).toISOString();
+  const limit = { limitedUntil: at(3 * HOUR), limitKind: "window" as const };
+  const own = account({ id: "claude-own", ...limit });
+  const other = account({ id: "claude-other", ...limit });
+
+  function banked(weekly: string | null, expires: string | null, available = 1): Usage {
+    return {
+      fetchedAt: at(-2 * HOUR),
+      windows: [{ id: "seven_day", label: "Weekly", usedPercent: 100, resetsAt: weekly }],
+      error: null,
+      cached: false,
+      resets: { available, usableNow: true, blockedReason: null, expiresAt: expires, refills: [], label: null },
+    };
+  }
+
+  it("spends the reset where the weekly rollover is farthest away", () => {
+    const usageOf = (id: string) => (id === "claude-own" ? banked(at(24 * HOUR), at(2 * HOUR)) : banked(at(5 * 24 * HOUR), null));
+    expect(redeemTarget(stateWith([own, other]), "claude", usageOf, NOW, null, "claude-own")?.id).toBe("claude-other");
+  });
+
+  it("counts a missing or past rollover as a week away", () => {
+    const usageOf = (id: string) => (id === "claude-own" ? banked(at(5 * 24 * HOUR), null) : banked(at(-HOUR), null));
+    expect(redeemTarget(stateWith([own, other]), "claude", usageOf, NOW, null, "claude-own")?.id).toBe("claude-other");
+  });
+
+  it("spends the reset that expires sooner when rollovers are within a day", () => {
+    const usageOf = (id: string) =>
+      id === "claude-own" ? banked(at(5 * 24 * HOUR), at(3 * 24 * HOUR)) : banked(at(4.5 * 24 * HOUR), at(24 * HOUR));
+    expect(redeemTarget(stateWith([own, other]), "claude", usageOf, NOW, null, "claude-own")?.id).toBe("claude-other");
+  });
+
+  it("keeps the agent's own account on a full tie", () => {
+    const usageOf = () => banked(at(5 * 24 * HOUR), null);
+    expect(redeemTarget(stateWith([other, own]), "claude", usageOf, NOW, null, "claude-own")?.id).toBe("claude-own");
+  });
+
+  it("skips accounts with room, without resets, on a spend cap, disabled or signed out", () => {
+    const far = banked(at(6 * 24 * HOUR), null);
+    const accounts = [
+      own,
+      account({ id: "claude-roomy" }),
+      account({ id: "claude-empty", ...limit }),
+      account({ id: "claude-capped", limitedUntil: at(3 * HOUR), limitKind: "budget" }),
+      account({ id: "claude-off", ...limit, disabled: true }),
+      account({ id: "claude-out", ...limit, signedIn: false }),
+    ];
+    const usageOf = (id: string) =>
+      id === "claude-own" ? banked(at(HOUR), null) : id === "claude-empty" ? banked(at(6 * 24 * HOUR), null, 0) : far;
+    expect(redeemTarget(stateWith(accounts), "claude", usageOf, NOW, null, "claude-own")?.id).toBe("claude-own");
+  });
+
+  it("finds nothing when no limited account holds a reset", () => {
+    expect(redeemTarget(stateWith([own, other]), "claude", () => null, NOW, null, "claude-own")).toBeUndefined();
+  });
+});
+
+describe("lapsingResets", () => {
+  const HOUR = 60 * 60_000;
+  const at = (offset: number) => new Date(NOW + offset).toISOString();
+  const limit = { limitedUntil: at(3 * HOUR), limitKind: "window" as const };
+
+  function offer(expires: string | null): Usage {
+    return {
+      fetchedAt: at(-3 * HOUR),
+      windows: [],
+      error: null,
+      cached: false,
+      resets: { available: 1, usableNow: true, blockedReason: null, expiresAt: expires, refills: [], label: null },
+    };
+  }
+
+  it("lists limited accounts whose reset expires within a day", () => {
+    const state = stateWith([
+      account({ id: "claude-lapsing", ...limit }),
+      account({ id: "claude-roomy" }),
+      account({ id: "claude-later", ...limit }),
+      account({ id: "claude-expired", ...limit }),
+      account({ id: "claude-forever", ...limit }),
+      account({ id: "claude-off", ...limit, disabled: true }),
+    ]);
+    const usageOf = (id: string) =>
+      ({
+        "claude-lapsing": offer(at(20 * HOUR)),
+        "claude-roomy": offer(at(20 * HOUR)),
+        "claude-later": offer(at(25 * HOUR)),
+        "claude-expired": offer(at(-HOUR)),
+        "claude-forever": offer(null),
+        "claude-off": offer(at(20 * HOUR)),
+      })[id];
+    expect(lapsingResets(state, usageOf, NOW).map((a) => a.id)).toEqual(["claude-lapsing"]);
+  });
+
+  it("counts a full window on a fresh reading as a limit", () => {
+    const state = stateWith([account({ id: "claude-full" })]);
+    const full: Usage = {
+      ...offer(at(20 * HOUR)),
+      fetchedAt: at(-60_000),
+      windows: [{ id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: at(HOUR) }],
+    };
+    expect(lapsingResets(state, () => full, NOW).map((a) => a.id)).toEqual(["claude-full"]);
   });
 });

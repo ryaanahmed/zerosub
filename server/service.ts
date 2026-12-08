@@ -50,7 +50,7 @@ import { homesDir } from "./paths";
 import { Reopener } from "./reopen";
 import { SwitchGuard } from "./switch-guard";
 import { loadReadings, mergeUsage, saveReadings, showLimit } from "./usage";
-import { chooseAccount, isLimited, mostAvailable } from "./routing";
+import { chooseAccount, isLimited, isWeeklyWindow, lapsingResets, mostAvailable, redeemTarget } from "./routing";
 import {
   MAIN_ACCOUNT_ID,
   StateStore,
@@ -87,6 +87,8 @@ const LOGIN_GRACE_MS = 3_000;
 const PRUNE_MS = 10 * 60_000;
 /** After a reset, limit notices from turns that were already running are stale. */
 const RESET_GRACE_MS = 5 * 60_000;
+/** At most one attempt per account this often to spend a reset about to expire, whatever the outcome. */
+const LAPSE_RETRY_MS = 30 * 60_000;
 const AGENT_LIST_MS = 3_000;
 const CONTINUATION_RESERVATION_TTL_MS = 10 * 60_000;
 
@@ -200,6 +202,8 @@ export class Service {
   private readonly usageRetryAt = new Map<string, number>();
   private usageSave: ReturnType<typeof setTimeout> | null = null;
   private readonly lastRedeemAt = new Map<string, number>();
+  /** When the lapse rule last tried to spend each account's expiring reset. */
+  private readonly lapseAttemptAt = new Map<string, number>();
   private readonly redeemLocks = new Map<string, Mutex>();
   private readonly browserSignIn = canSignInWithBrowser();
   private agentCache: { at: number; agents: Promise<AgentInfo[]> } | null = null;
@@ -290,6 +294,7 @@ export class Service {
         void this.refreshIdentity(account.id).catch(() => undefined);
       }
     }
+    if (this.prefs.autoRedeem) this.spendLapsingResets(state, now);
     for (const [id, login] of this.logins) {
       if (login.finishedAt && now - login.finishedAt > LOGIN_TTL_MS) this.logins.delete(id);
       else if (!login.finishedAt && now - Date.parse(login.view.startedAt) > LOGIN_TTL_MS) void this.cancelLogin(id);
@@ -648,11 +653,17 @@ export class Service {
       }
       return;
     }
-    const next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([account.id]), model);
+    const windowLimit = problem.kind === "limit" && problem.hit.kind === "window";
+    let next = mostAvailable(latest, family, (id) => this.usage.get(id), now, new Set([account.id]), model);
+    if (!next && windowLimit && this.prefs.autoRedeem) {
+      // Opt-in: every account is out, so a banked reset is spent where it buys the most time. When
+      // that is another account, the agent moves there as it would to any account with room.
+      next = await this.redeemElsewhere(latest, family, account, model, now);
+    }
     if (!next) {
-      if (problem.kind === "limit" && problem.hit.kind === "window" && this.prefs.autoRedeem && !account.disabled) {
+      if (windowLimit && this.prefs.autoRedeem && !account.disabled) {
         // Opt-in: every account is out, so spend a banked reset rather than stop.
-        const reply = await this.redeemOn(account, true);
+        const reply = await this.redeemOn(account, true, "no usable account");
         if (reply.outcome === "reset") {
           this.switchGuard.note(agentId, now);
           const continued = this.prefs.autoContinue;
@@ -803,17 +814,18 @@ export class Service {
    * a reset this host just spent across concurrent failovers, and spends one only while the provider
    * still sees the limit, so hosts sharing the account can't spend two on the same limit.
    */
-  private redeemOn(account: StoredAccount, automatic: boolean): Promise<RedeemReply> {
+  private redeemOn(account: StoredAccount, automatic: boolean, why: RedeemReason): Promise<RedeemReply> {
     let lock = this.redeemLocks.get(account.id);
     if (!lock) this.redeemLocks.set(account.id, (lock = new Mutex()));
     return lock.run(async () => {
       if (automatic && this.recentlyRedeemed(account.id)) {
         return { outcome: "reset", message: "A reset was just used on this account.", left: null };
       }
+      const before = weeklyResets(this.usage.get(account.id));
       const reply = await this.adapters[account.family]
         .redeemReset(account.home, { onlyAtLimit: automatic })
         .catch((error: unknown): RedeemReply => ({ outcome: "error", message: describe(error), left: null }));
-      console.log(`[ZeroSub] banked reset on ${account.label}: ${reply.outcome}`);
+      console.log(`[ZeroSub] banked reset on ${account.label} (${why}): ${reply.outcome}; weekly reset before: ${before}`);
       if (reply.outcome === "reset") {
         this.lastRedeemAt.set(account.id, Date.now());
         await this.afterReset(account.id, reply.left);
@@ -822,6 +834,47 @@ export class Service {
       }
       return reply;
     });
+  }
+
+  /**
+   * Spends a banked reset on the family's account where it buys the most time, when that is not the
+   * agent's own. Returns that account once it has room (the redeem worked, or it was refilled
+   * meanwhile); otherwise nothing, and the caller tries the agent's own account as before.
+   */
+  private async redeemElsewhere(
+    state: StoredState,
+    family: Family,
+    own: StoredAccount,
+    model: string | null | undefined,
+    now: number,
+  ): Promise<StoredAccount | undefined> {
+    const target = redeemTarget(state, family, (id) => this.usage.get(id), now, model, own.id);
+    if (!target || target.id === own.id) return undefined;
+    const reply = await this.redeemOn(target, true, "no usable account");
+    if (reply.outcome === "not_limited") {
+      // Refilled since its limit was recorded, so clear the marks without spending a reset.
+      await this.afterReset(target.id, reply.left);
+    }
+    if (reply.outcome !== "reset" && reply.outcome !== "not_limited") {
+      console.log(`[ZeroSub] no automatic reset for ${target.label}: ${reply.message}`);
+      return undefined;
+    }
+    return findAccount(await this.store.read(), target.id) ?? target;
+  }
+
+  /**
+   * Spends a banked reset that would expire within a day on an account already at its limit. Each
+   * account gets one attempt per `LAPSE_RETRY_MS` whatever the outcome, so a redeem that fails or does
+   * not take effect cannot spend resets in a loop. No agent is moved or continued from here.
+   */
+  private spendLapsingResets(state: StoredState, now: number): void {
+    for (const account of lapsingResets(state, (id) => this.usage.get(id), now)) {
+      if (now - (this.lapseAttemptAt.get(account.id) ?? Number.NEGATIVE_INFINITY) < LAPSE_RETRY_MS) continue;
+      this.lapseAttemptAt.set(account.id, now);
+      void this.redeemOn(account, true, "reset lapsing").catch((error: unknown) =>
+        log(`spending the expiring reset on ${account.label} failed`, error),
+      );
+    }
   }
 
   private async afterReset(accountId: string, left: number | null): Promise<void> {
@@ -834,10 +887,16 @@ export class Service {
       delete account.limitSource;
     });
     if (left !== null) this.updateResetCount(accountId, left);
-    // Give the provider a moment to settle before reading the refilled usage.
+    // Give the provider a moment to settle before reading the refilled usage, then log the weekly
+    // reset times so a restarted weekly window shows up next to the redeem that caused it.
     setTimeout(() => {
       this.usageAttemptAt.delete(accountId);
-      void this.refreshUsage(accountId, true).catch(() => undefined);
+      void this.refreshUsage(accountId, true)
+        .then(async () => {
+          const label = findAccount(await this.store.read(), accountId)?.label ?? accountId;
+          console.log(`[ZeroSub] ${label} weekly reset after the redeem: ${weeklyResets(this.usage.get(accountId))}`);
+        })
+        .catch(() => undefined);
     }, 5_000).unref?.();
   }
 
@@ -853,7 +912,7 @@ export class Service {
     const account = findAccount(await this.store.read(), accountId);
     if (!account) throw new Error("That account no longer exists.");
     if (!account.signedIn) throw new Error(`${account.label} is signed out. Sign it in first.`);
-    const reply = await this.redeemOn(account, false);
+    const reply = await this.redeemOn(account, false, "requested");
     let continued = false;
     if (reply.outcome === "reset" && agentId) {
       continued = await this.continueAfterReset(paseo, agentId, account, reply.message).catch(() => false);
@@ -2231,4 +2290,14 @@ function log(message: string, error: unknown): void {
 
 export function describe(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** Which rule asked for a banked reset to be spent, for the log. */
+type RedeemReason = "no usable account" | "reset lapsing" | "requested";
+
+/** Each weekly window's reset time in a reading, for the log. */
+function weeklyResets(usage: Usage | null | undefined): string {
+  const weekly = (usage?.windows ?? []).filter(isWeeklyWindow);
+  if (weekly.length === 0) return "unknown";
+  return weekly.map((window) => `${window.id} ${window.resetsAt ?? "unknown"}`).join(", ");
 }

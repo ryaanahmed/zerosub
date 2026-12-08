@@ -15,7 +15,7 @@ Use several Claude and ChatGPT (Codex) subscriptions side by side in [Paseo](htt
 - **Add accounts in the app.** Click **Add account** under Claude or ChatGPT and sign in on any device, including your phone. You don't need a terminal, environment variables or config files.
 - **Your existing CLI logins show up automatically.** Nothing changes until you add a second account.
 - **Pick an account per agent.** An account button in the message box shows which account each Claude or Codex agent uses. Tap it to switch.
-- **Automatic failover.** When an account hits its 5-hour or weekly limit, the agent moves to the account with the most room left and carries on. New agents skip exhausted accounts.
+- **Automatic failover.** When an account hits its 5-hour or weekly limit, the agent moves to another account and carries on, spending first the quota that would otherwise be lost soonest. New agents skip exhausted accounts.
 - **Live usage.** Each account shows its own 5-hour and weekly usage and when they reset. Accounts in use refresh about every minute and after each turn, and a limit shows up the moment it hits.
 - **Banked resets.** If a provider has banked limit resets on an account, you can use one from the account card or the agent's account button.
 - **Set an account aside.** Disable an account for a while and its agents move to your other accounts, then come back when you enable it again.
@@ -82,6 +82,7 @@ Then open **Accounts (ZeroSub)** in the sidebar.
    - A short note in the agent's timeline says what happened.
    - As a safety stop, one agent changes accounts at most 4 times in 10 minutes. If it hits that, its timeline says so; pick an account from its account button to carry on.
    - An exhausted account is skipped until it resets. If you know it has room again sooner, for example after upgrading or buying credits, press **Mark as available again** (the check mark) on its card.
+   - Among the accounts with room, ZeroSub picks in this order. For Opus, Sonnet and Haiku agents, an account whose Fable quota is spent comes first. An account at 90% or more of a limit shorter than a week comes last. Then the account whose quota would be lost soonest goes first: whichever comes earlier of its weekly rollover (unused weekly quota is lost then) and the expiry of a banked reset. Accounts whose usage hasn't been read yet come after those. Remaining ties go to the most room left, then the default account. **Spread new agents across accounts** applies the same order to new agents.
 
 ### Claude vs. ChatGPT when switching mid-conversation
 
@@ -96,6 +97,8 @@ Some plans come with banked limit resets: ChatGPT's reset credits, and Claude Co
 - **ChatGPT** uses Codex's own reset-credit API, the same one as `/usage` → reset in the Codex CLI. It never spends a credit while nothing is used up.
 - **Claude** uses Claude Code's limit-reset endpoint. Anthropic decides which accounts get resets; so far it reports the tested accounts as not eligible, so the button may not appear for Claude. It shows up by itself once an account has a reset.
 - **Use banked resets when every account is out** (off by default) spends one automatically, but only when every account of that provider is at its limit and the provider confirms the limit at that moment.
+  - A reset restarts the account's weekly window, so it buys the time until that account's own next weekly rollover. ZeroSub spends it on the account whose rollover is farthest away, not necessarily the agent's own, and moves the agent there. When two accounts' rollovers are within a day of each other, it uses the reset that expires sooner. If that redeem doesn't work, it tries the agent's own account.
+  - With the option on, a reset that would expire within a day is also spent on an account already at its limit, since waiting would lose it. ZeroSub tries this at most once every 30 minutes per account and moves no agent.
 
 ### When every account of a provider is out
 
