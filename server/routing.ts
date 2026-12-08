@@ -97,6 +97,28 @@ export function spendDeadline(usage: Usage | null | undefined, now: number, mode
 }
 
 /**
+ * How long the pool's measured demand takes to fill one account from empty to its limit. An account
+ * can reach its limit again at most once per this interval after its weekly rollover refills it.
+ */
+export const LIMIT_REFILL_MS = 48 * 60 * 60_000;
+
+/**
+ * Whether an account already at its limit should spend a banked reset now rather than hold it. A reset
+ * buys the time until the account's own next weekly rollover, and that time only shrinks, so the only
+ * reason to hold one is to spend it at a later limit. Between its weekly rollover R and the resets'
+ * expiry L the account can reach its limit again floor((L - R) / LIMIT_REFILL_MS) times, and none
+ * when R is at or after L, or unknown or past. Redeem now when it holds more resets than that. A reset
+ * with no expiry is held.
+ */
+export function redeemBeforeLapse(usage: Usage | null | undefined, now: number, model?: string | null): boolean {
+  const expiry = resetExpiry(usage, now);
+  if (expiry === null || !usage?.resets) return false;
+  const rollover = weeklyRollover(usage, now, model);
+  const laterLimits = rollover === null || rollover >= expiry ? 0 : Math.floor((expiry - rollover) / LIMIT_REFILL_MS);
+  return usage.resets.available > laterLimits;
+}
+
+/**
  * A fresh reading shows a relevant window shorter than a week at 90% or more that has not reset yet,
  * so new work would soon hit that limit.
  */
@@ -219,12 +241,9 @@ export function redeemTarget(
   return near[0]?.account;
 }
 
-/** How soon before a banked reset expires it is spent on an account already at its limit. */
-export const LAPSE_WINDOW_MS = 24 * 60 * 60_000;
-
 /**
- * Accounts holding a banked reset that expires within a day and that are at a window limit now, so
- * spending the reset costs nothing that waiting would keep.
+ * Accounts at a window limit now that hold more banked resets than they could spend at later limits
+ * before the resets expire (`redeemBeforeLapse`), so one is best spent at once.
  */
 export function lapsingResets(
   state: StoredState,
@@ -234,8 +253,7 @@ export function lapsingResets(
   return state.accounts.filter((account) => {
     if (!account.signedIn || account.disabled) return false;
     const usage = usageOf(account.id);
-    const expiry = resetExpiry(usage, now);
-    return expiry !== null && expiry - now < LAPSE_WINDOW_MS && windowLimited(account, usage, now);
+    return redeemBeforeLapse(usage, now) && windowLimited(account, usage, now);
   });
 }
 

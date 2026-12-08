@@ -1481,11 +1481,12 @@ describe("spending banked resets", () => {
     }
   });
 
-  it("spends a reset about to lapse on a limited account at most once per 30 minutes", async () => {
+  it("spends a reset it could lose on a limited account at most once per 30 minutes", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-09-23T12:00:00Z"));
     const redeemReset = vi.fn<FamilyAdapter["redeemReset"]>(async () => ({ outcome: "error", message: "Request failed", left: null }));
-    // The reset expires in 12 hours, while the account sits at its 5-hour limit.
+    // The reset expires in 12 hours, before the weekly rollover in five days, while the account sits
+    // at its 5-hour limit, so no later limit could use it.
     const usage: FamilyAdapter["usage"] = async () => atLimit(later(5 * 24 * HOUR), later(12 * HOUR));
     const { service, reopened, sent } = await setUp(
       { accounts: [account(MAIN, "marketing", "main")] as never, sessions: {} },

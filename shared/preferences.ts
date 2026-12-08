@@ -24,7 +24,8 @@ export const preferences = defineSettings({
     /**
      * When every account of a provider is at its limit, spend a banked reset instead of stopping, on the
      * account where it buys the most time (the farthest weekly rollover), and move the agent there. Also
-     * spends a reset that would expire within a day on an account already at its limit.
+     * spends a reset at once on an account already at its limit when that account could not reach its
+     * limit again often enough to use all its resets before they expire.
      */
     autoRedeem: z.boolean().default(false),
     /**

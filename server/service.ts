@@ -863,7 +863,8 @@ export class Service {
   }
 
   /**
-   * Spends a banked reset that would expire within a day on an account already at its limit. Each
+   * Spends a banked reset on an account already at its limit when it could not spend all its resets
+   * at later limits before they expire (`redeemBeforeLapse`). Each
    * account gets one attempt per `LAPSE_RETRY_MS` whatever the outcome, so a redeem that fails or does
    * not take effect cannot spend resets in a loop. No agent is moved or continued from here.
    */

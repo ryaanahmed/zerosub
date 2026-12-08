@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { Usage } from "../shared/model";
 import { applyEnv } from "./adapter";
-import { chooseAccount, isWeeklyWindow, lapsingResets, mostAvailable, redeemTarget, spendDeadline } from "./routing";
+import { chooseAccount, isWeeklyWindow, lapsingResets, mostAvailable, redeemBeforeLapse, redeemTarget, spendDeadline } from "./routing";
 import { emptyState, type StoredAccount, type StoredState } from "./state";
 
 const NOW = Date.parse("2026-09-23T12:00:00Z");
@@ -473,43 +473,62 @@ describe("lapsingResets", () => {
   const at = (offset: number) => new Date(NOW + offset).toISOString();
   const limit = { limitedUntil: at(3 * HOUR), limitKind: "window" as const };
 
-  function offer(expires: string | null): Usage {
+  /** `available` resets expiring at `expires`, on an account whose weekly window rolls over at `weekly`. */
+  function offer(expires: string | null, weekly: string | null = null, available = 1): Usage {
     return {
       fetchedAt: at(-3 * HOUR),
-      windows: [],
+      windows: [{ id: "seven_day", label: "Weekly", usedPercent: 40, resetsAt: weekly }],
       error: null,
       cached: false,
-      resets: { available: 1, usableNow: true, blockedReason: null, expiresAt: expires, refills: [], label: null },
+      resets: { available, usableNow: true, blockedReason: null, expiresAt: expires, refills: [], label: null },
     };
   }
 
-  it("lists limited accounts whose reset expires within a day", () => {
+  it("redeems when the weekly rollover comes after the resets expire", () => {
+    expect(redeemBeforeLapse(offer(at(3 * 24 * HOUR), at(5 * 24 * HOUR)), NOW)).toBe(true);
+  });
+
+  it("redeems one of two resets when only one later limit fits before they expire", () => {
+    // 60 hours between the rollover and the expiry leave room for one more limit.
+    expect(redeemBeforeLapse(offer(at(4 * 24 * HOUR + 60 * HOUR), at(4 * 24 * HOUR), 2), NOW)).toBe(true);
+  });
+
+  it("holds a single reset that a later limit can still use", () => {
+    expect(redeemBeforeLapse(offer(at(4 * 24 * HOUR + 60 * HOUR), at(4 * 24 * HOUR), 1), NOW)).toBe(false);
+  });
+
+  it("holds a reset whose expiry is far away", () => {
+    expect(redeemBeforeLapse(offer(at(60 * 24 * HOUR), at(3 * 24 * HOUR), 3), NOW)).toBe(false);
+  });
+
+  it("redeems when the rollover is unknown or past, and holds a reset that never expires", () => {
+    expect(redeemBeforeLapse(offer(at(30 * 24 * HOUR), null), NOW)).toBe(true);
+    expect(redeemBeforeLapse(offer(at(30 * 24 * HOUR), at(-HOUR)), NOW)).toBe(true);
+    expect(redeemBeforeLapse(offer(null, at(24 * HOUR)), NOW)).toBe(false);
+    expect(redeemBeforeLapse(offer(at(-HOUR), at(24 * HOUR)), NOW)).toBe(false);
+  });
+
+  it("lists only enabled, signed-in accounts at a window limit that should redeem now", () => {
     const state = stateWith([
       account({ id: "claude-lapsing", ...limit }),
       account({ id: "claude-roomy" }),
-      account({ id: "claude-later", ...limit }),
-      account({ id: "claude-expired", ...limit }),
-      account({ id: "claude-forever", ...limit }),
+      account({ id: "claude-holding", ...limit }),
+      account({ id: "claude-capped", limitedUntil: at(3 * HOUR), limitKind: "budget" }),
       account({ id: "claude-off", ...limit, disabled: true }),
+      account({ id: "claude-out", ...limit, signedIn: false }),
     ]);
-    const usageOf = (id: string) =>
-      ({
-        "claude-lapsing": offer(at(20 * HOUR)),
-        "claude-roomy": offer(at(20 * HOUR)),
-        "claude-later": offer(at(25 * HOUR)),
-        "claude-expired": offer(at(-HOUR)),
-        "claude-forever": offer(null),
-        "claude-off": offer(at(20 * HOUR)),
-      })[id];
+    const lapsing = offer(at(2 * 24 * HOUR), at(5 * 24 * HOUR));
+    const usageOf = (id: string) => (id === "claude-holding" ? offer(at(60 * 24 * HOUR), at(3 * 24 * HOUR)) : lapsing);
     expect(lapsingResets(state, usageOf, NOW).map((a) => a.id)).toEqual(["claude-lapsing"]);
   });
 
   it("counts a full window on a fresh reading as a limit", () => {
     const state = stateWith([account({ id: "claude-full" })]);
+    const lapsing = offer(at(20 * HOUR), at(5 * 24 * HOUR));
     const full: Usage = {
-      ...offer(at(20 * HOUR)),
+      ...lapsing,
       fetchedAt: at(-60_000),
-      windows: [{ id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: at(HOUR) }],
+      windows: [...lapsing.windows, { id: "five_hour", label: "5-hour", usedPercent: 100, resetsAt: at(HOUR) }],
     };
     expect(lapsingResets(state, () => full, NOW).map((a) => a.id)).toEqual(["claude-full"]);
   });
