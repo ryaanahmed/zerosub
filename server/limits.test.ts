@@ -224,6 +224,16 @@ describe("sign-in failures", () => {
     expect(detectClaudeSignOut({ outcome: completed, timeline: turn("The login form now validates emails.") })).toBeNull();
   });
 
+  it("recognises a Claude login that cannot be renewed", () => {
+    const message = "Failed to authenticate: this login reached its time limit and cannot be renewed";
+    expect(detectClaudeSignOut({ outcome: failed(message), timeline: [] })).toBe(message);
+  });
+
+  it("ignores unrelated Claude authentication failures", () => {
+    const message = "Failed to authenticate: the authentication server is unavailable";
+    expect(detectClaudeSignOut({ outcome: failed(message), timeline: [] })).toBeNull();
+  });
+
   it("recognises a revoked Codex refresh token", () => {
     const message =
       "Your access token could not be refreshed because your refresh token was already used. Please log out and sign in again.";

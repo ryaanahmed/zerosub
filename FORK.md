@@ -8,6 +8,7 @@ plugin ID `zerosub`, account storage layout and normal routing behavior.
 
 | Change | Reason and boundary |
 | --- | --- |
+| Expired Claude logins | When a turn reports that the Claude login has reached its time limit, ZeroSub checks the account through its existing sign-out path. Routing skips the account once sign-out is confirmed. |
 | Trusted Gobstopper endpoint | Claude providers using exactly `http://127.0.0.1:8260` remain eligible for subscription routing. Other URLs, explicit credentials, alternate backends and custom account homes remain excluded. This is a deliberate local deployment policy, not a general promise that every proxy is trusted. |
 | Windows session reload | Node cannot execute the npm `paseo.cmd` launcher directly through `execFile`. Invoke its sibling JavaScript entry point with the plugin's Node executable and separate arguments, without a shell. Refuse a missing entry point; other packaging layouts are not implied supported. |
 | Compact-client sign-in | Mobile web reports platform `web`, so the former native-platform check offered a localhost callback on the wrong computer. Native and compact clients default to code sign-in; wide web clients retain browser sign-in and the explicit method switch remains available. |
